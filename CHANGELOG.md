@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Support links:** added Ko-fi to the donation badges in `README.md`.
+
 ## 1.12 - 2026-11-27
 
 ### Fixed
