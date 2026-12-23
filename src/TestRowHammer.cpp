@@ -26,6 +26,7 @@
 #endif
 
 #include "TestEngineInternal.h"
+#include "MemoryTestKernels.h"
 namespace testsmem4u {
 using namespace simd;
 std::atomic<bool> g_rowhammer_large_page_warning_emitted{false};
@@ -61,12 +62,20 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
     std::random_device rd;
     std::mt19937_64 rng(rd());
 
-    const std::array<size_t, 4> row_stride_bytes = {
+    // Rows of one bank are typically 128 KiB to 1 MiB apart in physical addresses
+    // (channels x banks x row size), so the pairs (A, A + 2 * stride) reach that
+    // distance from the 64 KiB stride on. Bank hashing differs per controller, so
+    // no fixed stride proves row adjacency on a given system.
+    const std::array<size_t, 7> row_stride_bytes = {
         kMinRowHammerStrideBytes,
         size_t{16} * 1024,
         size_t{32} * 1024,
         size_t{64} * 1024,
+        size_t{128} * 1024,
+        size_t{256} * 1024,
+        size_t{512} * 1024,
     };
+    // Reads per aggressor and point (about 40 ms at 0.2 us per iteration, Zen 3).
     const size_t hammer_iterations = 200000;
 
     std::vector<size_t> usable_strides;
@@ -88,7 +97,7 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
     if (claimRowHammerBudgetLog(config)) {
         // usable_strides ascends; small (sub-)blocks drop the widest strides.
         LOG_INFO("RowHammer (Test %u): %llu points per GiB%s -> %zu points per invocation on %.1f MiB regions "
-                 "(%zu strides of %zu-%zu KiB, %zu iterations per point, both victim polarities)",
+                 "(%zu strides of %zu-%zu KiB, %zu reads per aggressor and point, both victim polarities)",
                  static_cast<unsigned>(config.test_number),
                  static_cast<unsigned long long>(config.parameter ? config.parameter : kRowHammerDefaultPointsPerGiB),
                  config.parameter ? "" : " (default)", hammer_points,
@@ -110,14 +119,15 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
         }
     }
 
+    // Failed aggressor reads classified per point before it is abandoned.
+    constexpr size_t kMaxFailedHammerReads = 8;
     const uint64_t victim_patterns[2] = { ~0ULL, 0ULL };
     RepetitionProgress steps(ctx, uint64_t{2} * hammer_points);
     for (int pass = 0; pass < 2 && !ctx.shouldStop(); ++pass) {
         uint64_t points_started = 0;
         steps.begin(uint64_t(pass) * hammer_points);
         const uint64_t victim_fill  = victim_patterns[pass];
-        const uint64_t aggr_toggle0 = ~victim_fill;
-        const uint64_t aggr_toggle1 =  victim_fill;
+        const uint64_t aggressor_fill = ~victim_fill;
 
         testPhase(ctx, "RowHammer fill", region);
         generate_pattern_uniform(ptr, count, victim_fill, true);
@@ -150,65 +160,84 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
 
             for (size_t i = 0; i < points_for_stride && !ctx.shouldStop(); ++i) {
                 steps.begin(uint64_t(pass) * hammer_points + std::min<uint64_t>(points_started++, hammer_points));
-                size_t idxA = hammer_dist(rng);
-                size_t idxB = idxA + row_stride_elements;
-                size_t idxC = idxA + 2 * row_stride_elements;
-
-                if (idxC >= count) continue;
+                // Whole 64-byte lines: the unit one DRAM burst transfers. The
+                // distribution leaves a full stride after C, so all lines fit.
+                const size_t lineA = hammer_dist(rng) / kLineWords * kLineWords;
+                const size_t lineB = lineA + row_stride_elements;
+                const size_t lineC = lineA + 2 * row_stride_elements;
+                auto verifyLine = [&](size_t line, const char* name) {
+                    simd::flush_cache_region(ptr + line, kLineWords * sizeof(uint64_t));
+                    TestEngine::verifyAndReport(region, ptr + line, kLineWords, line, 0, victim_fill, 0,
+                                                res, ctx, name, stop);
+                    progress.addBytes(kLineWords * sizeof(uint64_t));
+                };
 
                 // A new aggressor may previously have been a victim. Check it
                 // before overwriting so later points cannot erase an earlier flip.
                 testPhase(ctx, "RowHammer before reuse", region);
-                for (size_t idx : {idxA, idxC}) {
-                    simd::flush_cache_region(ptr + idx, sizeof(uint64_t));
-                    TestEngine::verifyAndReport(region, ptr + idx, 1, idx, 0, victim_fill, 0,
-                                                res, ctx, "RowHammer (Before reuse)", stop);
-                    progress.addBytes(sizeof(uint64_t));
+                for (size_t line : {lineA, lineC}) {
+                    verifyLine(line, "RowHammer (Before reuse)");
                     if (ctx.shouldStop()) break;
                 }
                 if (ctx.shouldStop()) break;
 
                 if (i % 512 == 0) {
-                    LOG_DEBUG("RowHammer: Hammering point %zu/%zu (idxA=%zu, idxB=%zu, idxC=%zu, stride=%zu)",
-                              i, points_for_stride, idxA, idxB, idxC, row_stride_elements);
+                    LOG_DEBUG("RowHammer: Hammering point %zu/%zu (lineA=%zu, lineB=%zu, lineC=%zu, stride=%zu)",
+                              i, points_for_stride, lineA, lineB, lineC, row_stride_elements);
                 }
 
-                testPhase(ctx, "RowHammer disturb", region);
-                std::array<void*, 2> aggressor_lines{ptr + idxA, ptr + idxC};
-                for (size_t k = 0; k < hammer_iterations && !ctx.shouldStop(); ++k) {
-                    uint64_t pattern = (k & 1) ? aggr_toggle1 : aggr_toggle0;
-#if defined(__x86_64__) || defined(_M_X64)
-                    _mm_stream_si64((long long*)&ptr[idxA], (long long)pattern);
-                    _mm_stream_si64((long long*)&ptr[idxC], (long long)pattern);
-                    _mm_sfence();
-#else
-                    __atomic_store_n(&ptr[idxA], pattern, __ATOMIC_RELAXED);
-                    __atomic_store_n(&ptr[idxC], pattern, __ATOMIC_RELAXED);
-                    std::atomic_thread_fence(std::memory_order_release);
-#endif
+                const std::array<size_t, 2> aggressors{lineA, lineC};
+                std::array<void*, 2> aggressor_lines{ptr + lineA, ptr + lineC};
+                auto fillAggressors = [&](uint64_t value) {
+                    for (size_t line : aggressors) simd::store_line_linear(ptr + line, kLineWords, value, 0);
                     simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size());
+                };
+                fillAggressors(aggressor_fill);
+
+                // Hammer with reads: each one must fetch the flushed line from DRAM.
+                // The former non-temporal writes only had to reach the controller's
+                // write queue, where repeated writes to one address can merge without
+                // activating the row; the rate per iteration is the same. Every
+                // fetched aggressor line is compared, so a read that fails under
+                // back-to-back accesses to two rows is reported as well.
+                testPhase(ctx, "RowHammer disturb", region);
+                size_t reads_done = 0;
+                size_t failed_reads = 0;
+                std::array<std::array<uint64_t, kLineWords>, 2> observed{};
+                for (; reads_done < hammer_iterations && !ctx.shouldStop(); ++reads_done) {
+                    std::array<unsigned, 2> mismatches{};
+                    for (size_t side = 0; side < aggressors.size(); ++side) {
+                        mismatches[side] = simd::verify_line_linear(ptr + aggressors[side], kLineWords, aggressor_fill,
+                                                                    0, observed[side].data());
+                    }
+                    simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size());
+                    if (!(mismatches[0] | mismatches[1])) continue;
+                    std::vector<std::pair<uint64_t, uint64_t>> errors;
+                    for (size_t side = 0; side < aggressors.size(); ++side) {
+                        for (size_t k = 0; k < kLineWords; ++k) {
+                            if ((mismatches[side] >> k) & 1U) errors.emplace_back(aggressors[side] + k, observed[side][k]);
+                        }
+                    }
+                    classifyAndLogErrors(region, ptr, errors, errors.size(), 0,
+                                         [&](size_t) { return aggressor_fill; }, res, ctx, "RowHammer (Aggressor read)",
+                                         stop);
+                    // Repair the line, but leave a persistently failing one instead
+                    // of logging it on each of the remaining iterations.
+                    if (++failed_reads >= kMaxFailedHammerReads) break;
+                    fillAggressors(aggressor_fill);
+                }
+                progress.addBytes(uint64_t{reads_done} * aggressors.size() * kLineWords * sizeof(uint64_t));
+                if (failed_reads) {
+                    LOG_WARN("RowHammer: %zu aggressor read(s) failed within %zu iterations (offsets %zu/%zu words)%s",
+                             failed_reads, reads_done, lineA, lineC,
+                             failed_reads >= kMaxFailedHammerReads ? "; point abandoned" : "");
                 }
 
                 // Observe the selected victim promptly, before another point
                 // can reuse it as an aggressor. The final sweep checks all others.
                 testPhase(ctx, "RowHammer victim", region);
-                const size_t victim_start = (idxB / 8) * 8;
-                const size_t victim_count = std::min<size_t>(8, count - victim_start);
-                simd::flush_cache_region(ptr + victim_start, victim_count * sizeof(uint64_t));
-                if (!ctx.shouldStop()) {
-                    TestEngine::verifyAndReport(region, ptr + victim_start, victim_count, victim_start,
-                                                0, victim_fill, 0, res, ctx, "RowHammer (Victim)", stop);
-                    progress.addBytes(victim_count * sizeof(uint64_t));
-                }
-#if defined(__x86_64__) || defined(_M_X64)
-                _mm_stream_si64((long long*)&ptr[idxA], (long long)victim_fill);
-                _mm_stream_si64((long long*)&ptr[idxC], (long long)victim_fill);
-                _mm_sfence();
-#else
-                __atomic_store_n(&ptr[idxA], victim_fill, __ATOMIC_RELAXED);
-                __atomic_store_n(&ptr[idxC], victim_fill, __ATOMIC_RELAXED);
-                std::atomic_thread_fence(std::memory_order_release);
-#endif
+                if (!ctx.shouldStop()) verifyLine(lineB, "RowHammer (Victim)");
+                fillAggressors(victim_fill);
             }
         }
 

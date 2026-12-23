@@ -161,6 +161,38 @@ void testEngineRegressions() {
             expect(g_rowhammer_large_page_warning_emitted.load(),
                    "Unmeasured allocation coverage still produces the RowHammer warning");
 
+            // Hammer reads are compared: one flipped bit in an aggressor line is
+            // reported once and repaired; hammering then continues, or stops the run
+            // when halt-on-error is set.
+            for (bool halt : {false, true}) {
+                TestContext fault_ctx;
+                auto* words = reinterpret_cast<uint64_t*>(hammer.base);
+                const size_t word_count = hammer.size / sizeof(uint64_t);
+                size_t disturbs = 0;
+                size_t aggressor = word_count;
+                fault_ctx.phase_hook = [&](const char* phase, const MemoryRegion&) {
+                    if (std::string(phase) != "RowHammer disturb" || disturbs++) return;
+                    // First point: victims are all ones, both aggressor lines zero.
+                    for (size_t i = 0; i < word_count && aggressor == word_count; ++i) {
+                        if (words[i] == 0) aggressor = i + 5;
+                    }
+                    if (aggressor < word_count) words[aggressor] ^= 0x10;
+                };
+                if (halt) {
+                    const auto halted = TestEngine::runRowHammerTest(fault_ctx, hammer, tc, true);
+                    expect(aggressor < word_count && halted.hard_errors == 1 && halted.total_errors() == 1 &&
+                               fault_ctx.shouldStop(),
+                           "A failed RowHammer aggressor read halts the run");
+                    continue;
+                }
+                const auto faulted = TestEngine::runRowHammerTest(fault_ctx, hammer, tc, false);
+                bool restored = true;
+                for (size_t i = 0; i < word_count; ++i) restored &= words[i] == 0;
+                expect(aggressor < word_count && disturbs == size_t{2} * 4 && faulted.hard_errors == 1 &&
+                           faulted.total_errors() == 1 && !fault_ctx.shouldStop() && restored,
+                       "A failed RowHammer aggressor read is reported once, repaired and hammering continues");
+            }
+
             // Regions at or below 24 KiB cannot run any RowHammer stride and must
             // fail closed instead of completing a cycle with zero verified bytes.
             MemoryRegion tiny = hammer;

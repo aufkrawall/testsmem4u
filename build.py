@@ -170,11 +170,7 @@ TARGETS = {
     "linux-x86": {
         "zig_target": "x86-linux-musl",
         "output": "testsmem4u-linux-x86",
-        # -Wno-atomic-alignment: on 32-bit x86 the uint64 RowHammer atomics have an
-        # ABI type-alignment of 4, but the tested region is page-aligned so every
-        # element is in fact 8-byte aligned at runtime. The warning is a provably
-        # false positive here, so it is suppressed only for this target.
-        "extra_flags": ["-pthread", "-msse2", "-Wno-atomic-alignment"],
+        "extra_flags": ["-pthread", "-msse2"],
         "obj_ext": ".o",
     },
     "linux-x86_64": {
@@ -609,12 +605,12 @@ TEST_ISA_FLAGS = {
 # WOW64. It catches word-width defects that 64-bit runners cannot observe, such
 # as 64-bit pattern values computed in 32-bit size_t (the linux-x86 release
 # target shares that data model). It is test-only, not a release target.
-# -msse2/-Wno-atomic-alignment match the linux-x86 release target's rationale.
+# -msse2 matches the linux-x86 release target.
 TEST_TARGET_X86 = {
     "zig_target": "x86-windows-gnu",
     "mingw_triple": "i686-w64-mingw32",
-    "extra_flags": ["-msse2", "-Wno-atomic-alignment", "-ladvapi32"],
-    "extra_flags_mingw": ["-msse2", "-Wno-atomic-alignment"],
+    "extra_flags": ["-msse2", "-ladvapi32"],
+    "extra_flags_mingw": ["-msse2"],
     "obj_ext": ".obj",
 }
 DEFAULT_TEST_ISAS = ["baseline", "v3", "x86"]
