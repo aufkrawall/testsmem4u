@@ -37,6 +37,7 @@
 #include "InputSpec.h"
 #include "RunDeadline.h"
 #include "IdleChunkCheck.h"
+#include "HardwareErrorMonitor.h"
 #include <future>
 #include <stdexcept>
 #include <array>
@@ -689,6 +690,7 @@ void testRunResultMerge() {
 #include "test_time_limit.h"
 #include "test_beat_mirror.h"
 #include "test_idle_check.h"
+#include "test_hardware_errors.h"
 
 } // namespace
 
@@ -783,6 +785,9 @@ int main() try {
     testIndependentWorkerExecution();
     testTimeLimitStopsRun();
     testIdleChunkCheckInSuite();
+    testHardwareErrorClassification();
+    testEdacCounters();
+    testHardwareErrorsFailTheRun();
     testDisabledEntriesAreNotScheduled();
     testPreparationExceptionCleanup();
     testStopBeforeRunIsKept();

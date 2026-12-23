@@ -1,0 +1,88 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace testsmem4u {
+
+// Errors the hardware detects and usually corrects itself never reach a data
+// comparison: ECC memory fixes single-bit errors, and links between CPU, fabric
+// and memory controller retry failed transfers. An unstable memory or fabric
+// clock can therefore pass every pattern test while the operating system logs a
+// stream of corrected errors. The monitor counts the ones reported during a run:
+// WHEA events (System log) on Windows, EDAC memory-controller counters on Linux.
+enum class HardwareErrorClass : uint8_t {
+    MEMORY,       // memory controller or DRAM (ECC)
+    INTERCONNECT, // bus/fabric transfers between CPU and memory or I/O
+    OTHER         // caches, core internals, PCI Express, unidentified
+};
+
+struct HardwareErrorCounts {
+    uint64_t memory = 0;
+    uint64_t interconnect = 0;
+    uint64_t other = 0;
+
+    // Errors on the path a RAM test exercises; these fail a run.
+    uint64_t relevant() const noexcept { return memory + interconnect; }
+};
+
+// Class of an x86 machine check from its MCi_STATUS error code (bits 15:0,
+// compound codes of the Intel SDM Vol. 3B, "Interpreting the MCA Error Codes",
+// which AMD uses for bus and cache errors as well).
+HardwareErrorClass classifyMachineCheck(uint64_t mci_status) noexcept;
+
+struct WheaEvent {
+    uint32_t id = 0;
+    std::optional<uint64_t> mci_status;
+    std::string detail; // compact "key=value" list of the useful event fields
+};
+
+// Extracts the fields above from a rendered WHEA-Logger event. False without an
+// event ID.
+bool parseWheaEvent(std::string_view xml, WheaEvent& event);
+HardwareErrorClass classifyWheaEvent(const WheaEvent& event) noexcept;
+
+struct EdacCounts {
+    size_t controllers = 0;
+    uint64_t corrected = 0;
+    uint64_t uncorrected = 0;
+};
+
+// Sums ce_count/ue_count of every mc<N> directory below root.
+EdacCounts readEdacCounts(const std::string& root);
+
+// Not thread-safe: the progress thread polls during a run, the main thread polls
+// once more after joining it.
+class HardwareErrorMonitor {
+public:
+    HardwareErrorMonitor();
+    ~HardwareErrorMonitor();
+    HardwareErrorMonitor(const HardwareErrorMonitor&) = delete;
+    HardwareErrorMonitor& operator=(const HardwareErrorMonitor&) = delete;
+
+    // Begins observing; errors reported earlier are not counted. Returns false and
+    // logs why when this system offers no source.
+    bool start();
+    // Collects and logs new errors. final_poll ignores the poll interval.
+    void poll(bool final_poll = false);
+    // Counts and logs `count` errors (called by poll; tests inject errors here).
+    void record(HardwareErrorClass kind, uint64_t count, const std::string& detail);
+
+    bool active() const noexcept { return source_ != nullptr; }
+    const HardwareErrorCounts& counts() const noexcept { return counts_; }
+    std::string summary() const;
+
+private:
+    struct Source;
+    std::unique_ptr<Source> source_;
+    HardwareErrorCounts counts_;
+    uint64_t relevant_lines_ = 0;
+    uint64_t other_lines_ = 0;
+};
+
+} // namespace testsmem4u

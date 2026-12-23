@@ -15,6 +15,7 @@
 #include "InputSpec.h"
 #include "RunDeadline.h"
 #include "IdleChunkCheck.h"
+#include "HardwareErrorMonitor.h"
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -574,6 +575,18 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
                  config.cycles ? " or after the configured cycles, whichever is first" : " (no cycle limit)");
     }
 
+    // Polled by the progress thread, then once more here after it has been joined.
+    HardwareErrorMonitor hardware;
+    hardware.start();
+    auto pollHardwareErrors = [&](bool final_poll) {
+        const uint64_t before = hardware.counts().relevant();
+        hardware.poll(final_poll);
+#ifdef TESTSMEM4U_TESTING
+        if (ctx.hardware_error_hook) ctx.hardware_error_hook(hardware);
+#endif
+        if (config.halt_on_error && hardware.counts().relevant() > before) ctx.requestStop();
+    };
+
     auto start = std::chrono::steady_clock::now();
     SequenceTimings timings(seq.size(), start);
     RunDeadline deadline;
@@ -593,6 +606,7 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
         while (!ctx.shouldStop()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             if (ctx.shouldStop()) break;
+            pollHardwareErrors(false);
 
             auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update).count() < 500) {
@@ -613,7 +627,7 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
             info.test_name = configs.at(seq[seq_idx]).function;
             const auto totals = ctx.progressSnapshot();
             info.bytes_tested = totals.bytes_tested;
-            info.errors = totals.total_errors();
+            info.errors = totals.total_errors() + hardware.counts().relevant();
             info.elapsed_seconds = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::seconds>(now - start).count());
             info.time_limit_seconds = config.time_limit_seconds;
@@ -770,6 +784,7 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
 
     ctx.requestStop();
     if (monitor.joinable()) monitor.join();
+    pollHardwareErrors(true);
 
     ConsoleDisplay::get().setTestingActive(false);
     ctx.finishProgress();
@@ -778,6 +793,10 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
     result.hard_errors = ctx.total_hard_errors.load(std::memory_order_relaxed);
     result.soft_errors = ctx.total_soft_errors.load(std::memory_order_relaxed);
     result.unverified_errors = ctx.total_unverified_errors.load(std::memory_order_relaxed);
+    result.hardware_memory_errors = hardware.counts().memory;
+    result.hardware_interconnect_errors = hardware.counts().interconnect;
+    result.hardware_other_errors = hardware.counts().other;
+    result.hardware_errors_monitored = hardware.active();
     result.bytes_tested = ctx.total_bytes.load(std::memory_order_relaxed);
     result.cycles_completed = scheduler.minimum() / enabled.size();
     for (const auto& line : timings.summary(seq, configs, threads, chunk_regions.size(), chunk_regions.front().size,
@@ -786,6 +805,7 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
     }
     for (const auto& line : timings.functionSummary(seq, configs)) LOG_INFO("%s", line.c_str());
     LOG_INFO("%s", idle_stats.summary().c_str());
+    LOG_INFO("%s", hardware.summary().c_str());
     LOG_INFO("Coverage: %llu complete cycles across every memory chunk",
              static_cast<unsigned long long>(result.cycles_completed));
     result.duration_seconds = std::chrono::duration<double>(end - start).count();
@@ -795,7 +815,7 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
     if (result.infrastructure_failure) result.stop_reason = "infrastructure failure";
     else if (config.cycles && result.cycles_completed >= config.cycles) result.stop_reason = "cycles";
     else if (deadline.expired()) result.stop_reason = "time limit";
-    else if (config.halt_on_error && result.total_errors()) result.stop_reason = "halt on error";
+    else if (config.halt_on_error && result.errorsDetected()) result.stop_reason = "halt on error";
     else result.stop_reason = "stop request"; // Ctrl+C, console close or a caller's stop
     LOG_INFO("Run end: reason=%s elapsed=%.1fs time-limit=%s complete-cycles=%llu cycle-limit=%u",
              result.stop_reason.c_str(), result.duration_seconds, formatTimeLimit(config.time_limit_seconds).c_str(),

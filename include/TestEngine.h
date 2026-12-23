@@ -18,6 +18,8 @@
 
 namespace testsmem4u {
 
+class HardwareErrorMonitor;
+
 struct TestContext {
     std::atomic<bool> stop_flag{false};
     const std::atomic<bool>* external_stop = nullptr;
@@ -25,6 +27,8 @@ struct TestContext {
     std::function<void(const char*, const MemoryRegion&)> phase_hook;
     std::function<std::chrono::steady_clock::time_point()> retention_clock;
     std::function<void()> monitor_hook;
+    // Runs after every hardware-error poll; tests record() errors through it.
+    std::function<void(HardwareErrorMonitor&)> hardware_error_hook;
     std::function<void()> failure_message_hook;
 #endif
     std::atomic<uint64_t> total_hard_errors{0};

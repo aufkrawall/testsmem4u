@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- **Hardware-reported errors fail a run:** ECC memory corrects single-bit errors, and CPU, fabric and memory controller retry failed transfers, so unstable memory or fabric clocks could pass every data comparison while the operating system logged corrected errors. The run now watches WHEA events on Windows (no elevation needed) and EDAC memory-controller counters on Linux. Memory and interconnect errors are listed under `Hardware-reported errors`, count in the live status line, trigger halt-on-error and give exit code `1`; PCI Express, cache and other errors are logged as warnings only. The log states at startup whether a source is available. Errors corrected inside DDR5 chips (on-die ECC) are not reported by the hardware and stay invisible.
+
 ### Improved
 
 - **RandomAccess checks everything it fetches:** every random access now compares and inverts the whole 64-byte line that DRAM transfers instead of one 8-byte word of it, so a read error anywhere in the burst is caught at once and correctly classified as hard or soft. The run time is unchanged: on a Ryzen 7 5700X (AVX2 build, 64 MB window) the same RandomAccess run checks 7.8 times as much data (105 GiB instead of 13.5 GiB). `Parameter` keeps its meaning (random accesses per memory chunk).

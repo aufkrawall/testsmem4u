@@ -43,6 +43,7 @@ Recent reliability work in this revision includes:
 - Locked-memory and large-page / hugepage allocation support when the platform allows it.
 - Separate `-v3` (AVX2) and `-v4` (AVX-512) binary variants; start the one matching your CPU. The program logs a hint if a faster variant would fit.
 - Detailed console progress and a persistent testsmem4u.log file.
+- Watches for errors the hardware corrects by itself (ECC memory, memory/fabric retries), which no data comparison can see: WHEA events on Windows, EDAC counters on Linux.
 
 ## Build
 
@@ -144,7 +145,7 @@ The executable now supports the following high-value operator options:
 ## Exit Codes
 
 - 0: success, informational command success, or dry-run success.
-- 1: memory test detected errors.
+- 1: errors detected: data mismatches, or memory/interconnect errors reported by the hardware during the run.
 - 2: CLI, configuration, preset, interrupted/incomplete run, or runtime infrastructure failure.
 
 ## Operational Notes
@@ -369,8 +370,20 @@ RowHammer remains a heuristic disturbance test. Because workers run independentl
 one chunk's RowHammer can disturb rows shared with a neighbouring chunk running a
 different test; errors found during such an overlap are flagged with a warning in
 the log. `RandomAccess` Parameter 1-100 is a pass multiplier, while larger values
-are an explicit access count per memory chunk. Firmware-reserved and OS-owned RAM
+are an explicit access count per memory chunk; each access checks and inverts one
+whole 64-byte line. Firmware-reserved and OS-owned RAM
 is outside this user-space tester's allocation.
+
+Unstable memory or fabric clocks do not always corrupt data: ECC memory corrects
+single-bit errors, and CPU, fabric and memory controller retry failed transfers.
+The results therefore list `Hardware-reported errors` separately. On Windows the
+program follows the WHEA-Logger events in the System log (no elevation needed); on
+Linux it reads the EDAC memory-controller counters, which exist only with ECC
+memory and a loaded driver. Memory and interconnect errors reported during a run
+fail it (exit code 1) and trigger `--halt-on-error`; PCI Express, cache and other
+errors are logged as warnings only. Windows may log corrected errors with a delay,
+so check the Event Viewer again after short runs. Errors corrected inside DDR5
+chips (on-die ECC) are not reported to the system and stay invisible.
 
 Implementation details, regression coverage, and local performance measurements are
 recorded in [the memory-testing wiki](llm-wiki/memory-testing.md).

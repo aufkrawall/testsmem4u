@@ -599,11 +599,12 @@ int main(int argc, char* argv[]) {
         ConsoleDisplay::get().printLine("Completed cycles: " + std::to_string(res.cycles_completed));
         if (!res.stop_reason.empty()) ConsoleDisplay::get().printLine("Stopped by: " + res.stop_reason);
     }
-    LOG_INFO("Results: verified-bytes=%llu complete-cycles=%llu errors=%llu duration=%.3fs stop=%s "
-             "infrastructure-failure=%s",
+    LOG_INFO("Results: verified-bytes=%llu complete-cycles=%llu errors=%llu hardware-errors=%llu duration=%.3fs "
+             "stop=%s infrastructure-failure=%s",
              static_cast<unsigned long long>(res.bytes_tested),
              static_cast<unsigned long long>(res.cycles_completed),
-             static_cast<unsigned long long>(res.total_errors()), res.duration_seconds,
+             static_cast<unsigned long long>(res.total_errors()),
+             static_cast<unsigned long long>(res.hardware_errors()), res.duration_seconds,
              res.stop_reason.empty() ? "none" : res.stop_reason.c_str(), res.infrastructure_failure ? "yes" : "no");
     {
         std::ostringstream ss;
@@ -624,6 +625,22 @@ int main(int argc, char* argv[]) {
         std::ostringstream ss;
         ss << "  Unverified:         " << res.unverified_errors;
         ConsoleDisplay::get().printLine(ss.str());
+    }
+    {
+        std::ostringstream ss;
+        ss << "Hardware-reported errors: ";
+        if (!res.hardware_errors_monitored) {
+            ss << "not monitored on this system";
+        } else {
+            ss << res.hardware_errors() << " (memory " << res.hardware_memory_errors << ", interconnect "
+               << res.hardware_interconnect_errors << ")";
+            if (res.hardware_other_errors) ss << "; outside the memory path: " << res.hardware_other_errors;
+        }
+        ConsoleDisplay::get().printLine(ss.str());
+        if (res.hardware_errors()) {
+            ConsoleDisplay::get().printError("The hardware corrected or reported errors on the memory path: "
+                                             "this memory/fabric configuration is not stable.");
+        }
     }
     {
         std::ostringstream ss;
