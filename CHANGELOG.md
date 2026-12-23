@@ -4,7 +4,7 @@
 
 ### New
 
-- **Hardware-reported errors fail a run:** ECC memory corrects single-bit errors, and CPU, fabric and memory controller retry failed transfers, so unstable memory or fabric clocks could pass every data comparison while the operating system logged corrected errors. The run now watches WHEA events on Windows (no elevation needed) and EDAC memory-controller counters on Linux. Memory and interconnect errors are listed under `Hardware-reported errors`, count in the live status line, trigger halt-on-error and give exit code `1`; PCI Express, cache and other errors are logged as warnings only. The log states at startup whether a source is available. Errors corrected inside DDR5 chips (on-die ECC) are not reported by the hardware and stay invisible.
+- **Hardware-reported errors fail a run:** ECC memory corrects single-bit errors, and CPU, fabric and memory controller retry failed transfers, so unstable memory or fabric clocks could pass every data comparison while the operating system logged corrected errors. The run now watches WHEA events on Windows (no elevation needed) and EDAC memory-controller counters on Linux. Memory and interconnect errors are listed under `Hardware-reported errors`, count in the live status line, trigger halt-on-error and give exit code `1`; PCI Express, cache and other errors are logged as warnings only; the log points out processor events whose code can mean either an L3 cache error or a DRAM ECC error on AMD systems. The log states at startup whether a source is available. Errors corrected inside DDR5 chips (on-die ECC) are not reported by the hardware and stay invisible.
 
 ### Improved
 

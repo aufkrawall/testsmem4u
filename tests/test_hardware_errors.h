@@ -34,6 +34,17 @@ void testHardwareErrorClassification() {
     expect(parseWheaEvent("<EventID>49</EventID><Data Name='Bank'>21</Data><Data Name='MciStatus'>0x90</Data>", event) &&
                event.mci_status == 0x90U && classifyWheaEvent(event) == Class::MEMORY,
            "Corrected memory error events use their own field names");
+    // AMD memory controllers report DRAM ECC errors with a code L3 errors share: not
+    // counted as memory, but the log line must say so.
+    event = {};
+    event.id = 19;
+    event.mci_status = 0xdc2040000000011bULL;
+    event.detail = "MCABank=17";
+    expect(classifyWheaEvent(event) == Class::OTHER &&
+               describeWheaEvent(event).rfind("WHEA event 19 MCABank=17 (ambiguous code 0x011b", 0) == 0,
+           "The machine-check code shared by L3 and AMD DRAM ECC errors is reported as ambiguous");
+    event.mci_status = 0x982000000002080bULL;
+    expect(describeWheaEvent(event) == "WHEA event 19 MCABank=17", "Unambiguous events carry no note");
     for (uint32_t id : {17U, 19U, 28U, 43U, 2U, 9999U}) {
         event = {};
         event.id = id;

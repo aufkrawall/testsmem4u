@@ -35,7 +35,9 @@ struct HardwareErrorCounts {
 
 // Class of an x86 machine check from its MCi_STATUS error code (bits 15:0,
 // compound codes of the Intel SDM Vol. 3B, "Interpreting the MCA Error Codes",
-// which AMD uses for bus and cache errors as well).
+// which AMD uses for bus and cache errors as well). AMD memory controllers report
+// DRAM ECC errors with a cache-hierarchy code (0x011B), which L3 errors can carry
+// too, so that code stays OTHER; describeWheaEvent points it out.
 HardwareErrorClass classifyMachineCheck(uint64_t mci_status) noexcept;
 
 struct WheaEvent {
@@ -48,6 +50,8 @@ struct WheaEvent {
 // event ID.
 bool parseWheaEvent(std::string_view xml, WheaEvent& event);
 HardwareErrorClass classifyWheaEvent(const WheaEvent& event) noexcept;
+// Log text: event ID, fields and a note if the machine-check code is ambiguous.
+std::string describeWheaEvent(const WheaEvent& event);
 
 struct EdacControllerCounts {
     bool has_corrected = false;

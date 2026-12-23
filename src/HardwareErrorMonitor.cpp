@@ -156,6 +156,18 @@ HardwareErrorClass classifyWheaEvent(const WheaEvent& event) noexcept {
     }
 }
 
+std::string describeWheaEvent(const WheaEvent& event) {
+    std::string text = "WHEA event " + std::to_string(event.id);
+    if (!event.detail.empty()) text += " " + event.detail;
+    // Generic read at level L3/generic, without the filter flag (bit 12).
+    constexpr uint64_t ambiguous_code = 0x011BU;
+    if ((event.id == 18 || event.id == 19) && event.mci_status &&
+        (*event.mci_status & 0xEFFFU) == ambiguous_code) {
+        text += " (ambiguous code 0x011b: an L3 cache error, or a DRAM ECC error from an AMD memory controller)";
+    }
+    return text;
+}
+
 EdacCounts readEdacCounts(const std::string& root) {
     EdacCounts counts;
     std::error_code error;
@@ -350,8 +362,7 @@ struct HardwareErrorMonitor::Source {
                 close(events[guard.index]);
                 events[guard.index] = nullptr;
                 monitor.record(parsed ? classifyWheaEvent(event) : HardwareErrorClass::OTHER, 1,
-                               parsed ? "WHEA event " + std::to_string(event.id) + " " + event.detail
-                                      : std::string("unreadable WHEA event"));
+                               parsed ? describeWheaEvent(event) : std::string("unreadable WHEA event"));
             }
             drained += returned;
             ++batches;
