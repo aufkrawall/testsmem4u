@@ -150,7 +150,7 @@ void testEngineRegressions() {
             g_rowhammer_large_page_warning_emitted.store(false);
             hammer.page_coverage = {hammer.size, hammer.size, size_t{2} * 1024 * 1024, true, true, hammer.size};
             // Parameter 1 point per GiB rounds to zero on 256 KiB; the floor is one
-            // point per usable stride (all four fit), per victim polarity.
+            // point per usable stride (four of seven fit on 256 KiB), per victim polarity.
             const auto result = TestEngine::runRowHammerTest(ctx, hammer, tc, false);
             expect(result.total_errors() == 0 && points == size_t{2} * 4,
                    "RowHammer runs one point per usable stride and polarity when the density rounds lower");
@@ -191,6 +191,39 @@ void testEngineRegressions() {
                 expect(aggressor < word_count && disturbs == size_t{2} * 4 && faulted.hard_errors == 1 &&
                            faulted.total_errors() == 1 && !fault_ctx.shouldStop() && restored,
                        "A failed RowHammer aggressor read is reported once, repaired and hammering continues");
+            }
+            {
+                // Persistent aggressor failures abandon the point at 8 failed reads
+                // and still account for all 8 completed hammer iterations.
+                TestContext abandon_ctx;
+                auto* words = reinterpret_cast<uint64_t*>(hammer.base);
+                const size_t word_count = hammer.size / sizeof(uint64_t);
+                size_t disturbs = 0;
+                size_t reinjects = 0;
+                size_t aggressor = word_count;
+                uint64_t bytes_before_first = 0;
+                uint64_t bytes_after_first = 0;
+                abandon_ctx.phase_hook = [&](const char* phase, const MemoryRegion&) {
+                    const std::string name(phase);
+                    if (name == "RowHammer disturb" && disturbs++ == 0) {
+                        bytes_before_first = abandon_ctx.total_bytes.load(std::memory_order_relaxed);
+                        for (size_t i = 0; i < word_count && aggressor == word_count; ++i) {
+                            if (words[i] == 0) aggressor = i + 5;
+                        }
+                        if (aggressor < word_count) words[aggressor] ^= 0x10;
+                    } else if (name == "RowHammer aggressor repaired" && aggressor < word_count && reinjects < 10) {
+                        ++reinjects;
+                        words[aggressor] ^= 0x10;
+                    } else if (name == "RowHammer victim" && disturbs == 1 && bytes_after_first == 0) {
+                        bytes_after_first = abandon_ctx.total_bytes.load(std::memory_order_relaxed);
+                    }
+                };
+                const auto abandoned = TestEngine::runRowHammerTest(abandon_ctx, hammer, tc, false);
+                const uint64_t expected_first_bytes = uint64_t{8} * 2 * simd::kLineWords * sizeof(uint64_t);
+                expect(aggressor < word_count && disturbs == size_t{2} * 4 && reinjects == 7 &&
+                           abandoned.hard_errors == 8 && abandoned.total_errors() == 8 &&
+                           bytes_after_first - bytes_before_first == expected_first_bytes,
+                       "RowHammer abandons a persistently failing point after 8 reads and accounts for all 8 iterations");
             }
 
             // Regions at or below 24 KiB cannot run any RowHammer stride and must

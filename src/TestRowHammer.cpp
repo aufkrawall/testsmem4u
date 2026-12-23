@@ -205,7 +205,7 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                 size_t reads_done = 0;
                 size_t failed_reads = 0;
                 std::array<std::array<uint64_t, kLineWords>, 2> observed{};
-                for (; reads_done < hammer_iterations && !ctx.shouldStop(); ++reads_done) {
+                while (reads_done < hammer_iterations && !ctx.shouldStop()) {
                     std::array<unsigned, 2> mismatches{};
                     for (size_t side = 0; side < aggressors.size(); ++side) {
                         mismatches[side] = simd::verify_line_linear(ptr + aggressors[side], kLineWords, aggressor_fill,
@@ -213,6 +213,7 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                     }
                     simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size(),
                                             kLineWords * sizeof(uint64_t));
+                    ++reads_done;
                     if (!(mismatches[0] | mismatches[1])) continue;
                     std::vector<std::pair<uint64_t, uint64_t>> errors;
                     for (size_t side = 0; side < aggressors.size(); ++side) {
@@ -225,8 +226,11 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                                          stop);
                     // Repair the line, but leave a persistently failing one instead
                     // of logging it on each of the remaining iterations.
-                    if (++failed_reads >= kMaxFailedHammerReads) break;
+                    if (++failed_reads >= kMaxFailedHammerReads || ctx.shouldStop()) break;
                     fillAggressors(aggressor_fill);
+#ifdef TESTSMEM4U_TESTING
+                    if (ctx.phase_hook) ctx.phase_hook("RowHammer aggressor repaired", region);
+#endif
                 }
                 progress.addBytes(uint64_t{reads_done} * aggressors.size() * kLineWords * sizeof(uint64_t));
                 if (failed_reads) {
@@ -238,8 +242,10 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                 // Observe the selected victim promptly, before another point
                 // can reuse it as an aggressor. The final sweep checks all others.
                 testPhase(ctx, "RowHammer victim", region);
-                if (!ctx.shouldStop()) verifyLine(line_b, "RowHammer (Victim)");
-                fillAggressors(victim_fill);
+                if (!ctx.shouldStop()) {
+                    verifyLine(line_b, "RowHammer (Victim)");
+                    fillAggressors(victim_fill);
+                }
             }
         }
 
