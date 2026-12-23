@@ -1,5 +1,34 @@
 # Recent Log
 
+## 2026-12-23 - Detection audit: unchecked burst data, hardware-corrected errors
+
+Full review of kernels, SIMD verifiers, scheduling, sizing, platform code and preset
+with the goal of finding unstable RAM as reliably and quickly as possible. No false
+negative was found in the verifiers (one load per word, samples from the register).
+Fixed (commits b75ed6a..HEAD):
+
+- **RandomAccess** compared one word of each fetched 64-byte line; now all eight.
+  Same run time, 7.8x verified bytes (64 MiB, 5700X). Mutation check: comparing only
+  the first word fails 84 assertions.
+- **RowHammer** hammered with NT writes that may merge in the write queue; now with
+  compared reads, plus 128-512 KiB strides. Time per point unchanged.
+- **Idle-chunk checks** now also follow marches, Walking*, LFSR and RowHammer (1288
+  instead of 869 checks in a two-cycle 64 MiB run).
+- **Hardware-reported errors** (WHEA/EDAC) fail a run; before, ECC corrections and
+  fabric retries were invisible and the run passed.
+- Cycle length for the default preset is unchanged; at 64 MiB RowHammer's share grows
+  (19% to 28% with a 200 ms RefreshStable dwell) because of the seven-point floor.
+- Rejected with measurements: flush elision for mirror/march, 32 RandomAccess lanes,
+  latency-based bank selection (all in [memory-testing](../memory-testing.md)).
+- Verification: Windows baseline/AVX2/x86 runners, 32 CLI/build tests (4 skipped),
+  ASan and UBSan AVX2 runners, WSL Linux x86_64/x86 runners, clang-tidy on all 31
+  units, cross-builds of linux-x86, linux-x86_64-v4, linux-arm64, windows-arm64,
+  bounded old/new A/B with the 1.12 release binary. Not run: AVX-512 and ARM64 code,
+  a full-size cycle, any test on unstable hardware or with a real WHEA/EDAC error.
+- Test-runner note: the C++ runners use fixed file names in the working directory;
+  run them in parallel only from separate directories (with a copy of `default.cfg`).
+- Open: idle/burst (load-step, power-down) stress; hardware efficacy of all stresses.
+
 ## 2026-11-27 - Release v1.12
 
 Bumped version string to `1.12` across runtime and changelog:

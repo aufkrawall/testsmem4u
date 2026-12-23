@@ -1,6 +1,10 @@
 # Memory testing: workload and coverage
 
-Last verified: 2026-11-21 for the v1.11 audit fixes (RowHammer >24 KiB minimum
+Last verified: 2026-12-23 for whole-line RandomAccess, read-based RowHammer, wider
+idle-chunk checks and the hardware-error monitor (Windows baseline/AVX2/x86, WSL
+Linux x86_64/x86, ASan/UBSan AVX2 runners, CLI suite, clang-tidy, Linux/ARM64
+cross-builds, bounded 64 MiB old/new A/B; no real WHEA/EDAC error available);
+2026-11-21 for the v1.11 audit fixes (RowHammer >24 KiB minimum
 chunk / thread-cap / tail-merge and zero-byte completion guard, non-zero exit
 codes on interrupted finite/zero-byte runs, Windows `VirtualLock` without
 `SeLockMemoryPrivilege`, `QueryWorkingSetEx` residency checks + standard
@@ -63,6 +67,8 @@ long-run stalls; low for tested native progress/accounting paths.
   complement generate/verify (SimpleTest Pattern Mode 3, MirrorMove128 data).
 - `include/IdleChunkCheck.h`, `src/IdleChunkCheck.cpp`, `ResidualPattern` in
   `include/Types.h`: idle-chunk checks (leftover data re-verified on the next claim).
+- `include/HardwareErrorMonitor.h`, `src/HardwareErrorMonitor.cpp`: WHEA (Windows) and
+  EDAC (Linux) errors the hardware reports during a run.
 - `include/RunDeadline.h`, `include/InputSpec.h`: run time limit timer and the
 - `include/CgroupMemoryLimit.h`, `include/SimdCpuSupport.h`: hierarchical Linux
   cgroup memory limits and full psABI `x86-64-v2`/`v3`/`v4` + XCR0 feature checks.
@@ -498,7 +504,10 @@ cached copy (Intel SDM Vol. 1 "Caching of Temporal vs. Non-Temporal Data"; older
 CPUs such as Pentium M could update a cached line in place, but lack SSE4.1).
 Measured with `tools/probes/nt_fill_cache_probe.cpp` on Zen 3: reads after an AVX2
 or MOVNTI fill of clean or dirty cached lines take DRAM time, equal to after
-CLFLUSHOPT (11.3-13.7 us per 256 KiB) against 1.9 us when cached. AMD's own manual
+CLFLUSHOPT (11.3-13.7 us per 256 KiB) against 1.9 us when cached. Also rejected
+(2026-12-23): dropping the flush after mirror moves and turning march replacements
+into NT stores without flushes; both gained only ~7% in those kernels (~3% of a
+cycle), not worth weakening the rule that loaded lines are flushed before verifying. AMD's own manual
 text was not retrieved; run the probe on new CPU families. The probe uses CLFLUSH
 where CPUID lacks CLFLUSHOPT (Haswell/Broadwell, pre-Zen; it used to SIGILL there)
 and `--clflush` forces it; both measured equal on Zen 3. Kept flushes: after any
@@ -568,7 +577,10 @@ likely absorbs part of the intended row-miss effect (unmeasured).
 
 Idle-chunk checks (`IdleChunkCheck.cpp`): kernels that complete with known data set
 `TestResult::residual` (SimpleTest all modes, MirrorMove, MirrorMove128 without
-lead/tail words, RandomAccess); `runRegionWork` keeps it for sub-blocks only when
+lead/tail words, RandomAccess; since 2026-12-23 also MovingInversion, -Walking and
+Walking* as UNIFORM, RowHammer as UNIFORM 0, MovingInversionLFSR and LFSRPattern as
+LFSR with the first state in p0). BlockMove, Modulo20 and RefreshStable leave none.
+A cancelled march leaves none either (inverted or mixed data); `runRegionWork` keeps it for sub-blocks only when
 every block left the same global-address data (so block-wise mirror moves leave
 none). The worker records it per chunk before releasing the lease; the next claim
 flushes and re-verifies the whole chunk ("Idle check after <test>") before the entry
@@ -587,13 +599,22 @@ and runs its multi-worker corruption injection only with two usable CPUs; a sing
 `[SKIP]` line states the available count otherwise. The wizard time-input fixture
 requests one thread so CPU clamping cannot fail an unrelated parsing assertion.
 
-RandomAccess issues up to 16 independent locations in disjoint address bands,
-checks the original, inverted, and restored values, and flushes/fences writes as
-a batch. Distinct indices prevent outstanding writes from conflicting. Initial
+RandomAccess issues up to 16 independent 64-byte lines in disjoint address bands,
+checks the original, inverted, and restored values of all eight words
+(`simd::verify_line_linear`/`store_line_linear`; a region's last line may be
+partial), and flushes/fences writes as a batch. Until 2026-12-23 it compared and
+inverted only one word per fetched line, so 7/8 of every burst was unchecked at that
+point (errors in the original/inverted phase were written back and found by the
+final sweep; errors in the restored phase were lost). Lines are prefetched before
+comparing: 16 whole-line comparisons exceed the out-of-order window. Same duration
+for the same Parameter, 7.8x the verified bytes (64 MiB, 16 threads, 5700X, AVX2).
+32 lanes gave only ~4% more accesses/s and were not adopted; re-reads of lines still
+cached from an earlier visit only matter for windows near the LLC size. Distinct indices prevent outstanding writes from conflicting. Initial
 and final full-region sweeps cover unselected cells and collateral corruption; the
 region is flushed after the initial sweep so random reads cannot hit its cached tail.
 The configured access count remains exact, including the partial last batch.
-Parameter 1-100 (0 = 1) is a pass multiplier; >100 is an explicit per-region access
+Parameter 1-100 (0 = 1) gives Parameter x words line accesses (unchanged, so each
+line is visited about 8 x Parameter times); >100 is an explicit per-region access
 count (`randomAccessIterations`). executeSuite warns about the latter at startup.
 Stored values are `randomAccessValue(word, salt) = salt + word * kRandomAccessStep`
 (odd golden-ratio step, so every word stays unique and aliasing remains detectable;
@@ -614,7 +635,8 @@ RandomAccess prepares band starts/sizes once, retaining the original native
 remainder calculation, RNG sequence, addresses and partial-batch counts. Written
 addresses use `flush_cache_lines` with one dispatch/fence. Each volatile read's
 original observation is retained; a repaired-after-load fault still counts as soft.
-Reciprocal remainders and a separate load-then-compare array were tested but
+(Since 2026-12-23 the remainder selects a line, so the address sequence differs from
+older versions.) Reciprocal remainders and a separate load-then-compare array were tested but
 rejected: longer one-/sixteen-worker measurements showed no throughput gain.
 
 False-positive audit (2026-10-14): `tests/test_random_access.h` exercises clean
@@ -684,14 +706,51 @@ per stride and polarity on 256 KiB (Parameter 1 gave 2 victims under the old rul
 Logging: one INFO budget line per RowHammer entry, keyed by test number, density
 and block size (`claimRowHammerBudgetLog`, at most 16 per run, reset in `runTests`;
 a run-wide flag hid every entry after the first), naming the stride range actually
-used (regions of 192 KiB or less drop the 64 KiB stride); per-stride `Sweeping
+used (a stride needs a region of more than three strides); per-stride `Sweeping
 stride` lines and a per-invocation summary (points, elapsed, errors, `[stopped]`)
 are DEBUG.
 
-Aggressor writes retain SFENCE, both line flushes and MFENCE each iteration;
-`flush_cache_lines` dispatches the two-address flush once. Victim/reuse checks and
-point/iteration budgets are unchanged. The software contracts are regression
-tested; physical activation rates and fault-detection gains remain unmeasured.
+Hammering (changed 2026-12-23): both aggressor lines are filled with the victim's
+complement once, then read 200,000 times with CLFLUSHOPT/MFENCE per iteration, and
+every fetched line is compared. The former non-temporal writes only had to reach the
+controller's write queue, where repeated writes to one address can merge without a
+row activation. A failing aggressor read is classified as `RowHammer (Aggressor
+read)`, the line is repaired, and the point is abandoned after eight failures.
+Time per point is unchanged (~42 ms, 14 points per 3.6 MiB chunk in 0.59 s against
+0.58 s). A standalone kernel benchmark had suggested twice the rate; the real
+program did not confirm it, so measure RowHammer changes in the program.
+Strides are 8-512 KiB: same-bank rows are typically 128 KiB-1 MiB apart, so the
+former 64 KiB maximum rarely reached them. Regions of 1.5 MiB or less drop the
+widest strides; tiny chunks have a floor of seven instead of four points.
+
+Rejected: choosing same-bank pairs by row-conflict latency. On the 5700X (2 MiB
+pages, single idle-time thread, drift-corrected) the latency distribution of random
+pairs showed no separable conflict mode, and under 16-worker load it would be worse.
+Physical activation rates and fault-detection gains remain unmeasured.
+
+## Hardware-reported errors (2026-12-23)
+
+ECC corrections and retried fabric/memory transfers never reach a data comparison,
+so an unstable configuration could pass every kernel. `HardwareErrorMonitor` is
+polled by the progress thread (200 ms) and once more after joining it.
+
+- Windows: pull subscription (`EvtSubscribe` with a signal event, future events only)
+  to `Microsoft-Windows-WHEA-Logger` levels 1-3 in the System log; `wevtapi.dll` is
+  loaded from System32 at run time, no elevation needed. IDs follow the provider
+  manifest (`Get-WinEvent -ListProvider`): 22/23/46-49 memory, 20/21 AMD northbridge
+  (interconnect), 18/19 processor by MCi_STATUS code, everything else OTHER.
+- `classifyMachineCheck`: bits 15:0 without the filter flag; `0x0080-0x00FF` and
+  `0x0280-0x02FF` memory controller, `0x0800-0x0FFF` bus/interconnect (the Zen fabric
+  clock error `0x982000000002080b` is one), otherwise OTHER (caches, TLB, internal).
+- Linux: sums `ce_count`/`ue_count` of `/sys/devices/system/edac/mc/mc<N>` every 5 s;
+  without ECC memory or a driver there is no source and the log says so.
+- Memory and interconnect errors count in the status line, trigger halt-on-error and
+  exit code 1 (`RunResult::errorsDetected`); they stay separate from
+  `total_errors()`. OTHER errors only warn. Detail lines are capped (16/4), counts exact.
+- Limits: Windows may log corrected errors late, after a short run has ended; DDR5
+  on-die ECC corrections are not reported by any interface. Not verified against a
+  real WHEA/EDAC error; live delivery was checked with the same code subscribed to
+  the PowerShell operational channel.
 
 ## Default preset layout (interleaved, 2026-11-14)
 
@@ -1086,6 +1145,11 @@ The 2026-09-30 Linux unlocked startup and preparation-thread defects are fixed;
 see [the review/fix log](log/recent.md) for reproduction and validation. Historical
 clang-tidy-clean claims remain unverified because the old workflow skipped files
 and accepted warnings; current analysis uses the corrected fail-closed gate.
+
+No test exercises power-state transitions: all workers load memory continuously, so
+instability that appears only after idle periods or on load steps (power-down exit,
+voltage transients) is not covered. A phase-aligned idle/burst test is an open idea;
+its benefit needs unstable hardware to judge.
 
 No temperature sensor or unstable-memory experiment was performed. Higher useful
 load does not establish a universal optimum or a particular error-detection speedup.

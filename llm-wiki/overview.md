@@ -28,6 +28,10 @@ sibling variant would fit (no auto-relaunch, removed 2026-06-10 by user decision
   testing ended (infrastructure failure > cycles > time limit > halt on error > stop
   request). `include/IdleChunkCheck.h` re-verifies a chunk's leftover data on the
   next claim.
+- `include/HardwareErrorMonitor.h`, `src/HardwareErrorMonitor.cpp`: counts memory and
+  interconnect errors the hardware reports during a run (WHEA events, EDAC counters);
+  they fail the run like data mismatches. Details in
+  [memory testing](memory-testing.md#hardware-reported-errors-2026-12-23).
 - `src/HugePageSetup.cpp`, `include/HugePageSetup.h`: checked Linux THP policy
   inspection and stream-driven runtime setup component, with injectable controls
   for deterministic regression coverage. Linux startup invokes it after the final
@@ -128,7 +132,8 @@ sibling variant would fit (no auto-relaunch, removed 2026-06-10 by user decision
   `testsmem4u.log` via `Logger::attachFile` when a real test run starts (preserving
   previous logs across `--dry-run`, invalid configs/presets, and privilege exits).
 - CLI exit codes (`resolveRunExitCode`): `0` only on completed runs with verified
-  bytes, `1` on detected memory errors, `2` on infrastructure failure, interrupted
+  bytes, `1` on detected memory errors (data mismatches or hardware-reported
+  memory/interconnect errors), `2` on infrastructure failure, interrupted
   finite runs (`--cycles` or `--duration`), or zero verified bytes; Windows second
   Ctrl+C force-termination exits with `STATUS_CONTROL_C_EXIT` instead of `0`.
 - Config persistence and crash recovery (`src/ConfigManager.cpp`): `saveConfig`
