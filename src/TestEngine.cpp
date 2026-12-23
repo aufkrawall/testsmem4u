@@ -796,7 +796,8 @@ RunResult TestEngine::executeSuite(const Config& config, const MemoryRegion& reg
     result.hardware_memory_errors = hardware.counts().memory;
     result.hardware_interconnect_errors = hardware.counts().interconnect;
     result.hardware_other_errors = hardware.counts().other;
-    result.hardware_errors_monitored = hardware.active();
+    result.hardware_errors_monitored = hardware.active() || hardware.degraded();
+    result.hardware_errors_degraded = hardware.degraded();
     result.bytes_tested = ctx.total_bytes.load(std::memory_order_relaxed);
     result.cycles_completed = scheduler.minimum() / enabled.size();
     for (const auto& line : timings.summary(seq, configs, threads, chunk_regions.size(), chunk_regions.front().size,

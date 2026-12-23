@@ -82,6 +82,7 @@ struct RunResult {
     uint64_t hardware_interconnect_errors = 0;
     uint64_t hardware_other_errors = 0;
     bool hardware_errors_monitored = false;
+    bool hardware_errors_degraded = false;
     uint64_t bytes_tested = 0;
     uint64_t cycles_completed = 0;
     double duration_seconds = 0.0;

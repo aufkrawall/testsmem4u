@@ -109,10 +109,19 @@ HardwareErrorClass classifyMachineCheck(uint64_t mci_status) noexcept {
 
 bool parseWheaEvent(std::string_view xml, WheaEvent& event) {
     event = {};
-    const size_t tag = xml.find("<EventID");
+    constexpr std::string_view prefix = "<EventID";
+    size_t tag = std::string_view::npos;
+    for (size_t pos = 0; (pos = xml.find(prefix, pos)) != std::string_view::npos; pos += prefix.size()) {
+        if (pos + prefix.size() >= xml.size()) break;
+        const char next = xml[pos + prefix.size()];
+        if (next == '>' || next == '/' || next == ' ' || next == '\t' || next == '\r' || next == '\n') {
+            tag = pos;
+            break;
+        }
+    }
     if (tag == std::string_view::npos) return false;
     const size_t begin = xml.find('>', tag);
-    if (begin == std::string_view::npos) return false;
+    if (begin == std::string_view::npos || xml[begin - 1] == '/') return false;
     const size_t end = xml.find('<', begin);
     if (end == std::string_view::npos) return false;
     const auto id = parseNumber(xml.substr(begin + 1, end - begin - 1));
@@ -280,20 +289,54 @@ struct HardwareErrorMonitor::Source {
     }
 
     void collect(HardwareErrorMonitor& monitor, bool final_poll) {
+        if (monitor.degraded()) return;
         if (WaitForSingleObject(signal, 0) != WAIT_OBJECT_0 && !final_poll) return;
         // Reset before draining: a record arriving meanwhile signals again.
         ResetEvent(signal);
+        // Bound non-final polls so a WHEA storm cannot starve halt-on-error or
+        // status updates while workers keep running; final polls cap shutdown.
+        const size_t max_batches = final_poll ? 256 : 4;
         std::array<EVT_HANDLE, 16> events{};
         DWORD returned = 0;
-        while (next(subscription, static_cast<DWORD>(events.size()), events.data(), 0, 0, &returned)) {
-            for (DWORD i = 0; i < returned; ++i) {
+        size_t batches = 0;
+        while (batches < max_batches) {
+            if (!next(subscription, static_cast<DWORD>(events.size()), events.data(), 0, 0, &returned)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_NO_MORE_ITEMS && err != ERROR_TIMEOUT) {
+                    LOG_WARN("Hardware errors: Windows WHEA subscription failed mid-run (error=%lu); further "
+                             "hardware errors will not be noticed", err);
+                    monitor.markDegraded();
+                }
+                return;
+            }
+            struct BatchGuard {
+                decltype(&EvtClose) close_fn;
+                EVT_HANDLE* handles;
+                DWORD count;
+                DWORD index = 0;
+                ~BatchGuard() {
+                    for (; index < count; ++index) {
+                        if (handles[index]) close_fn(handles[index]);
+                    }
+                }
+            } guard{close, events.data(), returned};
+            for (; guard.index < returned; ++guard.index) {
                 WheaEvent event;
-                const bool parsed = parseWheaEvent(renderXml(events[i]), event);
-                close(events[i]);
+                const bool parsed = parseWheaEvent(renderXml(events[guard.index]), event);
+                close(events[guard.index]);
+                events[guard.index] = nullptr;
                 monitor.record(parsed ? classifyWheaEvent(event) : HardwareErrorClass::OTHER, 1,
                                parsed ? "WHEA event " + std::to_string(event.id) + " " + event.detail
                                       : std::string("unreadable WHEA event"));
             }
+            ++batches;
+        }
+        if (!final_poll) {
+            // More events may still be queued; wake the next tick immediately.
+            SetEvent(signal);
+        } else {
+            LOG_WARN("Hardware errors: Windows WHEA final drain reached %zu events; stopping drain to finish shutdown",
+                     max_batches * events.size());
         }
     }
 };
@@ -301,10 +344,13 @@ struct HardwareErrorMonitor::Source {
 bool HardwareErrorMonitor::start() {
     auto source = std::make_unique<Source>();
     if (!source->open()) {
+        const DWORD err = GetLastError();
+        last_error_ = static_cast<uint32_t>(err);
         LOG_WARN("Hardware errors: cannot subscribe to Windows WHEA events (error=%lu); errors corrected by the "
-                 "hardware (ECC, memory/fabric retries) will not be noticed", GetLastError());
+                 "hardware (ECC, memory/fabric retries) will not be noticed", err);
         return false;
     }
+    last_error_ = 0;
     source_ = std::move(source);
     LOG_INFO("Hardware errors: watching Windows WHEA events; reported memory and interconnect errors fail the run");
     return true;
@@ -365,7 +411,7 @@ HardwareErrorMonitor::HardwareErrorMonitor() = default;
 HardwareErrorMonitor::~HardwareErrorMonitor() = default;
 
 void HardwareErrorMonitor::poll(bool final_poll) {
-    if (source_) source_->collect(*this, final_poll);
+    if (source_ && !degraded_) source_->collect(*this, final_poll);
 }
 
 void HardwareErrorMonitor::record(HardwareErrorClass kind, uint64_t count, const std::string& detail) {
@@ -386,9 +432,12 @@ void HardwareErrorMonitor::record(HardwareErrorClass kind, uint64_t count, const
 }
 
 std::string HardwareErrorMonitor::summary() const {
-    if (!active() && !counts_.relevant() && !counts_.other) return "Hardware errors: not monitored";
-    return "Hardware errors: memory=" + std::to_string(counts_.memory) +
-           " interconnect=" + std::to_string(counts_.interconnect) + " other=" + std::to_string(counts_.other);
+    if (!active() && !degraded_ && !counts_.relevant() && !counts_.other) return "Hardware errors: not monitored";
+    std::string text = "Hardware errors: memory=" + std::to_string(counts_.memory) +
+                       " interconnect=" + std::to_string(counts_.interconnect) +
+                       " other=" + std::to_string(counts_.other);
+    if (degraded_) text += " (monitoring interrupted mid-run)";
+    return text;
 }
 
 } // namespace testsmem4u

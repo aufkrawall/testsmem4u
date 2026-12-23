@@ -106,8 +106,12 @@ public:
     void poll(bool final_poll = false);
     // Counts and logs `count` errors (called by poll; tests inject errors here).
     void record(HardwareErrorClass kind, uint64_t count, const std::string& detail);
+    // Marks an active subscription as failed mid-run; already-recorded counts stay.
+    void markDegraded() noexcept { degraded_ = true; }
 
-    bool active() const noexcept { return source_ != nullptr; }
+    bool active() const noexcept { return source_ != nullptr && !degraded_; }
+    bool degraded() const noexcept { return degraded_; }
+    uint32_t lastError() const noexcept { return last_error_; }
     const HardwareErrorCounts& counts() const noexcept { return counts_; }
     std::string summary() const;
 
@@ -117,6 +121,8 @@ private:
     HardwareErrorCounts counts_;
     uint64_t relevant_lines_ = 0;
     uint64_t other_lines_ = 0;
+    uint32_t last_error_ = 0;
+    bool degraded_ = false;
 };
 
 } // namespace testsmem4u

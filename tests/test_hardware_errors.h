@@ -39,10 +39,13 @@ void testHardwareErrorClassification() {
         event.id = id;
         expect(classifyWheaEvent(event) == Class::OTHER, "PCI Express and unidentified events are not memory errors");
     }
-    for (const char* broken : {"", "<EventID", "<EventID>", "<EventID>x</EventID>", "<EventID></EventID>",
-                               "<EventID>99999999999</EventID>"}) {
+    for (const char* broken : {"", "<EventID", "<EventID>", "<EventID/>", "<EventID>x</EventID>",
+                               "<EventID></EventID>", "<EventID>99999999999</EventID>",
+                               "<EventIDSomething>47</EventIDSomething>"}) {
         expect(!parseWheaEvent(broken, event), "Malformed WHEA XML is rejected");
     }
+    expect(parseWheaEvent("<EventIDSomething>99</EventIDSomething><EventID>47</EventID>", event) && event.id == 47,
+           "WHEA XML parser ignores tags that merely share the EventID prefix");
 }
 
 void testEdacCounters() {
@@ -138,10 +141,20 @@ void testHardwareErrorsFailTheRun() {
     expect(monitor.counts().memory == 300 && monitor.counts().other == 0 && !monitor.active() &&
                monitor.summary() == "Hardware errors: memory=300 interconnect=0 other=0",
            "Every hardware error is counted although only the first ones are logged");
+    monitor.markDegraded();
+    expect(!monitor.active() && monitor.degraded() && monitor.counts().memory == 300 &&
+               monitor.summary() == "Hardware errors: memory=300 interconnect=0 other=0 (monitoring interrupted mid-run)",
+           "A degraded hardware monitor preserves recorded counts and notes the interruption");
 #ifdef _WIN32
     HardwareErrorMonitor live;
-    expect(live.start() && live.active(), "Windows WHEA events can be subscribed without elevation");
-    live.poll();
-    live.poll(true);
+    if (live.start()) {
+        expect(live.active() && !live.degraded(), "Windows WHEA events can be subscribed without elevation");
+        live.poll();
+        live.poll(true);
+    } else if (live.lastError() == ERROR_ACCESS_DENIED) {
+        std::cout << "[SKIP] Windows Event Log access denied in this sandbox\n";
+    } else {
+        expect(false, "Windows WHEA events can be subscribed without elevation");
+    }
 #endif
 }

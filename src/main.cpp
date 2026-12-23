@@ -629,12 +629,13 @@ int main(int argc, char* argv[]) {
     {
         std::ostringstream ss;
         ss << "Hardware-reported errors: ";
-        if (!res.hardware_errors_monitored) {
+        if (!res.hardware_errors_monitored && !res.hardware_errors() && !res.hardware_other_errors) {
             ss << "not monitored on this system";
         } else {
             ss << res.hardware_errors() << " (memory " << res.hardware_memory_errors << ", interconnect "
                << res.hardware_interconnect_errors << ")";
             if (res.hardware_other_errors) ss << "; outside the memory path: " << res.hardware_other_errors;
+            if (res.hardware_errors_degraded) ss << "; monitoring interrupted mid-run";
         }
         ConsoleDisplay::get().printLine(ss.str());
         if (res.hardware_errors()) {
