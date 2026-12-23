@@ -142,12 +142,13 @@ inline uint64_t globalWordStart(const MemoryRegion& region, size_t local_start_i
     return uint64_t{region.base_offset_bytes / sizeof(uint64_t)} + local_start_idx;
 }
 
-// RandomAccess Parameter: values up to this limit are passes over the region
-// (0 means 1 pass); larger values are an explicit access count per region.
+// RandomAccess Parameter: values up to this limit give Parameter x (words in the
+// region) random line accesses (0 means 1); larger values are an explicit access
+// count per region. Each access covers a whole 64-byte line.
 constexpr uint32_t kRandomAccessPassLimit = 100;
 
-// RandomAccess checks up to this many words per batch, one per disjoint address
-// band, each through original/inverted/restored phases.
+// RandomAccess checks up to this many 64-byte lines per batch, one per disjoint
+// address band, each through original/inverted/restored phases.
 constexpr size_t kRandomAccessLanes = 16;
 
 // Per-region cap on `RandomAccess mismatch:` debug lines; later mismatching

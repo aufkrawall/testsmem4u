@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- **RandomAccess checks everything it fetches:** every random access now compares and inverts the whole 64-byte line that DRAM transfers instead of one 8-byte word of it, so a read error anywhere in the burst is caught at once and correctly classified as hard or soft. The run time is unchanged: on a Ryzen 7 5700X (AVX2 build, 64 MB window) the same RandomAccess run checks 7.8 times as much data (105 GiB instead of 13.5 GiB). `Parameter` keeps its meaning (random accesses per memory chunk).
+
 ### Changed
 
 - **Support links:** added Ko-fi to the donation badges in `README.md`.

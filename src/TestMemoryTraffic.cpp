@@ -1,4 +1,5 @@
 #include "TestEngineInternal.h"
+#include "MemoryTestKernels.h"
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -146,46 +147,66 @@ TestResult TestEngine::runRandomAccess(TestContext& ctx, const MemoryRegion& reg
     const auto started = std::chrono::steady_clock::now();
     const uint64_t iterations = randomAccessIterations(config.parameter, count);
     uint64_t state = 0x1234567890ABCDEFULL ^ word_start ^ salt;
+    // Every access checks and rewrites one whole 64-byte line, the unit DRAM
+    // transfers. Until 2026-12-23 only the selected 8-byte word was compared, so
+    // seven eighths of every fetched burst went unchecked and unchanged. Regions
+    // start on a line boundary (page-aligned chunks, MiB-sized blocks).
+    constexpr size_t line_words = simd::kLineWords;
+    const size_t lines = (count + line_words - 1) / line_words;
     constexpr size_t lanes = kRandomAccessLanes;
-    std::array<size_t, lanes> indices{};
+    std::array<size_t, lanes> indices{}; // first word of each selected line
     std::array<size_t, lanes> band_starts{};
     std::array<size_t, lanes> band_sizes{};
     std::array<void*, lanes> flush_lines{};
+    std::array<uint64_t, line_words> observed{};
     std::vector<std::pair<uint64_t, uint64_t>> errors;
-    errors.reserve(lanes);
+    errors.reserve(lanes * line_words);
     uint64_t mismatch_batches = 0;
-    const size_t width = std::min(lanes, count);
-    const size_t band_words = count / width;
+    const size_t width = std::min(lanes, lines);
+    const size_t band_lines = lines / width;
     for (size_t lane = 0; lane < width; ++lane) {
-        band_starts[lane] = band_words * lane;
-        const size_t span = lane + 1 == width ? count - band_starts[lane] : band_words;
+        band_starts[lane] = band_lines * lane;
+        const size_t span = lane + 1 == width ? lines - band_starts[lane] : band_lines;
         band_sizes[lane] = span;
     }
+    auto lineWords = [&](size_t idx) { return std::min(line_words, count - idx); };
+    // The complement of linear data is linear too: ~(v + k * s) == ~v - k * s.
+    constexpr uint64_t inverted_step = 0 - kRandomAccessStep;
     testPhase(ctx, "Random checks", region);
     RepetitionProgress steps(ctx, iterations);
     for (uint64_t done = 0; done < iterations && !ctx.shouldStop();) {
         // One relaxed store per 64Ki accesses keeps status updates off the hot path.
         if ((done & 0xFFFF) < width) steps.begin(done);
         const size_t n = static_cast<size_t>(std::min<uint64_t>(width, iterations - done));
+        size_t batch_words = 0;
         // Disjoint address bands guarantee no duplicate outstanding writes.
         // Independent loads and batched flushes expose memory-level parallelism.
         for (size_t lane = 0; lane < n; ++lane) {
-            indices[lane] = band_starts[lane] + randomWord(state) % band_sizes[lane];
+            indices[lane] = (band_starts[lane] + randomWord(state) % band_sizes[lane]) * line_words;
             flush_lines[lane] = ptr + indices[lane];
+            batch_words += lineWords(indices[lane]);
         }
         for (unsigned phase = 0; phase < 3 && !ctx.shouldStop(); ++phase) {
             errors.clear();
+            // Start all misses before comparing: the comparisons of 16 whole lines
+            // do not fit the out-of-order window, which would serialize the reads.
+            for (size_t lane = 0; lane < n; ++lane) __builtin_prefetch(ptr + indices[lane]);
             for (size_t lane = 0; lane < n; ++lane) {
                 const size_t idx = indices[lane];
-                const uint64_t expected = phase == 1 ? ~valueAt(idx) : valueAt(idx);
-                const uint64_t observed = *static_cast<volatile uint64_t*>(ptr + idx);
+                const size_t words = lineWords(idx);
+                const uint64_t first = valueAt(idx);
+                const unsigned mismatches =
+                    phase == 1 ? simd::verify_line_linear(ptr + idx, words, ~first, inverted_step, observed.data())
+                               : simd::verify_line_linear(ptr + idx, words, first, kRandomAccessStep, observed.data());
 #ifdef TESTSMEM4U_TESTING
                 if (ctx.phase_hook) ctx.phase_hook("Random observed", region);
 #endif
-                if (observed != expected) errors.emplace_back(idx, observed);
+                for (size_t k = 0; mismatches >> k; ++k) {
+                    if ((mismatches >> k) & 1U) errors.emplace_back(idx + k, observed[k]);
+                }
             }
             if (!errors.empty() && ++mismatch_batches <= kRandomAccessMismatchLogLimit) {
-                LOG_DEBUG("RandomAccess mismatch: offset=%zu batch-start=%llu phase=%s lanes=%zu samples=%zu%s",
+                LOG_DEBUG("RandomAccess mismatch: offset=%zu batch-start=%llu phase=%s lanes=%zu words=%zu%s",
                           region.base_offset_bytes, static_cast<unsigned long long>(done),
                           phase == 0 ? "original" : phase == 1 ? "inverted" : "restored", n, errors.size(),
                           mismatch_batches == kRandomAccessMismatchLogLimit
@@ -194,20 +215,22 @@ TestResult TestEngine::runRandomAccess(TestContext& ctx, const MemoryRegion& reg
             classifyAndLogErrors(region, ptr, errors, errors.size(), 0,
                                  [&](size_t idx) { return phase == 1 ? ~valueAt(idx) : valueAt(idx); },
                                  res, ctx, "RandomAccess", stop);
-            progress.addBytes(n * sizeof(uint64_t));
+            progress.addBytes(batch_words * sizeof(uint64_t));
             if (phase == 2 || ctx.shouldStop()) break;
             for (size_t lane = 0; lane < n; ++lane) {
                 const size_t idx = indices[lane];
-                ptr[idx] = phase == 0 ? ~valueAt(idx) : valueAt(idx);
+                const uint64_t first = valueAt(idx);
+                if (phase == 0) simd::store_line_linear(ptr + idx, lineWords(idx), ~first, inverted_step);
+                else simd::store_line_linear(ptr + idx, lineWords(idx), first, kRandomAccessStep);
             }
             simd::flush_cache_lines(flush_lines.data(), n);
         }
         done += n;
     }
-    LOG_DEBUG("RandomAccess: offset=%zu words=%zu accesses=%llu (Parameter=%u) lanes=%zu salt=0x%016llx "
-              "flush=batch errors=%llu mismatch-batches=%llu in %.3fs%s",
+    LOG_DEBUG("RandomAccess: offset=%zu words=%zu line-accesses=%llu (Parameter=%u) lanes=%zu line-words=%zu "
+              "salt=0x%016llx flush=batch errors=%llu mismatch-batches=%llu in %.3fs%s",
               region.base_offset_bytes, count, static_cast<unsigned long long>(iterations), config.parameter,
-              width, static_cast<unsigned long long>(salt),
+              width, line_words, static_cast<unsigned long long>(salt),
               static_cast<unsigned long long>(res.total_errors()),
               static_cast<unsigned long long>(mismatch_batches),
               std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),

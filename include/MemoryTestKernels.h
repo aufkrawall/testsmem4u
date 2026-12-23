@@ -70,6 +70,15 @@ constexpr size_t kLfsrGenerationLanes = 2;
 constexpr size_t kLfsrGenerationLanes = 1;
 #endif
 
+// One cache line (words <= 8) of linear data: word k must hold first + k * step.
+// Loads every word exactly once and returns a bit per mismatching word; observed
+// (8 entries) receives the loaded values only when the result is non-zero.
+constexpr size_t kLineWords = 8;
+unsigned verify_line_linear(const uint64_t* line, size_t words, uint64_t first, uint64_t step, uint64_t* observed);
+
+// Cached stores of first + k * step to words 0..words-1 (words <= 8).
+void store_line_linear(uint64_t* line, size_t words, uint64_t first, uint64_t step);
+
 // Cached complement writes to all words except protected_offset modulo 20.
 // No protected word is loaded or stored, including partial final spans.
 void fill_modulo20(uint64_t* memory, size_t count, size_t protected_offset, uint64_t value);

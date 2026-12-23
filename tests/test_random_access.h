@@ -1,5 +1,35 @@
 #pragma once
 
+void testLineLinearKernels() {
+    alignas(64) std::array<uint64_t, 24> memory{};
+    constexpr uint64_t sentinel = 0xA53C96E17BD0428FULL;
+    constexpr uint64_t first = 0xFFFFFFFFFFFFFFF0ULL; // wraps within the line
+    constexpr uint64_t step = 0x9E3779B97F4A7C15ULL;
+    for (size_t words = 0; words <= simd::kLineWords; ++words) {
+        memory.fill(sentinel);
+        uint64_t* line = memory.data() + 8;
+        simd::store_line_linear(line, words, first, step);
+        bool stored = true;
+        for (size_t i = 0; i < memory.size(); ++i) {
+            const bool inside = i >= 8 && i - 8 < words;
+            stored &= memory[i] == (inside ? first + (i - 8) * step : sentinel);
+        }
+        std::array<uint64_t, simd::kLineWords> observed{};
+        expect(stored && simd::verify_line_linear(line, words, first, step, observed.data()) == 0,
+               "Line kernel stores exactly the selected words and accepts them");
+        for (size_t bad = 0; bad < words; ++bad) {
+            line[bad] ^= uint64_t{1} << (bad * 8);
+            line[words - 1] ^= uint64_t{1} << 63;
+            const unsigned expected = (1U << bad) | (1U << (words - 1));
+            expect(simd::verify_line_linear(line, words, first, step, observed.data()) == expected &&
+                       observed[bad] == line[bad] && observed[words - 1] == line[words - 1],
+                   "Line kernel reports every mismatching word with its observed value");
+            line[bad] ^= uint64_t{1} << (bad * 8);
+            line[words - 1] ^= uint64_t{1} << 63;
+        }
+    }
+}
+
 void testRandomAccessContracts() {
     alignas(64) std::array<uint64_t, 1088> memory{};
     constexpr uint64_t sentinel = 0xA53C96E17BD0428FULL;
@@ -25,8 +55,15 @@ void testRandomAccessContracts() {
                 const uint64_t accesses = randomAccessIterations(parameter, count);
                 expect(result.total_errors() == 0 && !ctx.shouldStop(),
                        "RandomAccess clean phases never invent errors at offset/size/parameter boundaries");
-                expect(result.bytes_tested == (count ? 2 * region.size + 3 * accesses * sizeof(uint64_t) : 0),
-                       "RandomAccess checks exactly two sweeps and three reads per selected word");
+                // Each access reads one whole 64-byte line three times; only a region's
+                // partial last line is shorter, and which accesses hit it is random.
+                const size_t tail = count % simd::kLineWords;
+                const size_t largest = std::min(count, simd::kLineWords);
+                const size_t smallest = tail ? tail : largest;
+                const uint64_t sweeps = 2 * uint64_t{region.size};
+                expect(result.bytes_tested >= sweeps + 3 * accesses * smallest * sizeof(uint64_t) &&
+                           result.bytes_tested <= sweeps + 3 * accesses * largest * sizeof(uint64_t),
+                       "RandomAccess checks exactly two sweeps and three reads per selected line");
                 bool restored = true;
                 for (size_t i = 0; i < memory.size(); ++i) {
                     const uint64_t expected =
@@ -38,20 +75,24 @@ void testRandomAccessContracts() {
         }
     }
 
-    // With lanes + 1 words, every band but the last contains one word, so lane k
-    // reads word k and each phase of a batch makes kRandomAccessLanes
+    // With lanes + 1 lines, every band but the last contains one line, so lane k
+    // reads line k and each phase of a batch makes kRandomAccessLanes
     // observations. Lane 0's post-load hook can therefore corrupt lane 1 before
     // its load, at any phase. Repairing in lane 1's post-load hook models a
     // transient observation exactly, without races, sleeps, or a second
     // implementation of the random generator.
     constexpr size_t lanes = kRandomAccessLanes;
-    constexpr size_t words = lanes + 1;
+    constexpr size_t words = (lanes + 1) * simd::kLineWords;
     // An explicit access count spanning more than two batches lets restored-phase
     // damage be observed again by the next batch.
     constexpr uint32_t accesses = kRandomAccessPassLimit + 1;
     static_assert(lanes >= 2 && words <= memory.size() - 8 && accesses > 2 * lanes,
-                  "Fault injection needs two single-word lanes and a following batch");
-    for (size_t phase = 0; phase < 3; ++phase) {
+                  "Fault injection needs two single-line lanes and a following batch");
+    // Any word of lane 1's line: when only the selected word was compared, damage
+    // in the other seven words of a fetched line stayed unseen at this point.
+    for (size_t injection = 0; injection < 3 * simd::kLineWords; ++injection) {
+        const size_t phase = injection / simd::kLineWords;
+        const size_t victim = simd::kLineWords + injection % simd::kLineWords;
         for (bool transient : {false, true}) {
             for (bool halt : {false, true}) {
                 MemoryRegion region{};
@@ -66,10 +107,10 @@ void testRandomAccessContracts() {
                     if (std::string(name) != "Random observed") return;
                     const size_t observation = observations++;
                     if (observation == phase * lanes) {
-                        memory[1] ^= 0x74;
+                        memory[victim] ^= 0x74;
                         injected = true;
                     } else if (transient && observation == phase * lanes + 1) {
-                        memory[1] ^= 0x74;
+                        memory[victim] ^= 0x74;
                         repaired = true;
                     }
                 };

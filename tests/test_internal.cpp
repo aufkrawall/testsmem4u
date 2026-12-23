@@ -754,6 +754,7 @@ int main() try {
     testErrorClassification();
 
     testEngineRegressions();
+    testLineLinearKernels();
     testRandomAccessInvertsFullWords();
     testRandomAccessContracts();
     testCacheFlushGeometry();
