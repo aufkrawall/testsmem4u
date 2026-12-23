@@ -1,5 +1,46 @@
 # Recent Log
 
+## 2026-12-23 - Review fixes for detection audit and hardware-error monitor
+
+Code review of `b75ed6a..b7b17b2` found five concrete issues; all are fixed
+(commits `863f788..2db36b2`, one per fix):
+
+- **Linux EDAC per-controller baselines (`863f788`):** summing all `mc<N>` controllers
+  before diffing and treating any total decrease as a reset turned another controller's
+  pre-existing counts (or a transiently unreadable controller) into phantom memory errors.
+  `EdacTracker` now tracks per-controller baselines, preserves them across transient
+  read failures (warning once), isolates single-controller resets, and parses sysfs
+  counts strictly as unsigned decimal (`parseDecimalFile`).
+- **Windows WHEA drain bounds & mid-run failure detection (`38a7192`):** bounded
+  `EvtNext` draining to 4 batches per non-final poll (re-signaling when more remain)
+  and 256 batches on final drain so a WHEA storm cannot starve `halt-on-error` or
+  status updates; checked `GetLastError()` on `EvtNext` failure to warn once and mark
+  monitoring degraded (`RunResult::hardware_errors_degraded`) without hiding recorded
+  counts; added RAII `EVT_HANDLE` batch cleanup; required a tag boundary after
+  `<EventID` in `parseWheaEvent`; handled sandbox `ERROR_ACCESS_DENIED` cleanly in the
+  live Windows subscription test.
+- **Idle LFSR halt & block-merge guard (`df5973c`):** `verifyLfsrBlock` now checks
+  `ctx.shouldStop()` and updates `progress.addBytes` per 512-word slice instead of
+  scanning an entire 2 MiB block after halt; `ResidualPattern::sameData` explicitly
+  rejects block-relative `Kind::LFSR`.
+- **Sub-64-byte flush granule coverage (`9bbffd1`):** `flush_cache_lines` now takes
+  `span_bytes` (default 64) and steps across every intersecting flush granule via
+  `forEachFlushGranule` when `cache_line_size < span_bytes`, keeping the single-flush
+  fast path on 64-byte-line CPUs; RandomAccess and RowHammer pass 64 bytes explicitly.
+- **RowHammer abandoned-point count & post-stop writes (`2db36b2`):** `reads_done`
+  increments immediately after each aggressor read/flush so abandoning at 8 failures
+  logs 8-of-8 iterations and accounts all 8 iterations' bytes (fixing the off-by-one
+  "8 failed within 7 iterations"); post-stop aggressor writes are skipped.
+- **Verification:** `python build.py --tests` (Windows baseline/AVX2/x86 runners + 32
+  CLI/build tests, 4 Linux-only skipped; live Windows WHEA subscription succeeded; all
+  three runners logged `8 aggressor read(s) failed within 8 iterations ...; point abandoned`),
+  `python build.py --lint` (31 files clean, warnings as errors), `python build.py --run-sanitizers`
+  (ASan and UBSan baseline/AVX2 + CLI suite passed), cross-builds of `windows-x86_64-v4`,
+  `linux-x86`, `linux-x86_64`, `linux-x86_64-v3`, `linux-x86_64-v4`, `linux-arm64`,
+  `windows-arm64`, and a 3 s WSL smoke run of `testsmem4u-linux-x86_64` (27.60 GiB
+  verified, 0 errors). Not verified: real WHEA/EDAC hardware errors, ARM64/AVX-512
+  runtime execution.
+
 ## 2026-12-23 - Detection audit: unchecked burst data, hardware-corrected errors
 
 Full review of kernels, SIMD verifiers, scheduling, sizing, platform code and preset

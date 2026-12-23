@@ -581,8 +581,10 @@ lead/tail words, RandomAccess; since 2026-12-23 also MovingInversion, -Walking a
 Walking* as UNIFORM, RowHammer as UNIFORM 0, MovingInversionLFSR and LFSRPattern as
 LFSR with the first state in p0). BlockMove, Modulo20 and RefreshStable leave none.
 A cancelled march leaves none either (inverted or mixed data); `runRegionWork` keeps it for sub-blocks only when
-every block left the same global-address data (so block-wise mirror moves leave
-none). The worker records it per chunk before releasing the lease; the next claim
+every block left the same global-address data (`ResidualPattern::sameData` explicitly
+rejects block-relative `Kind::LFSR`, so block-wise LFSR and mirror moves leave none).
+`verifyLfsrBlock` checks `ctx.shouldStop()` after each 512-word slice and accounts
+verified bytes per slice so halting on a corrupted idle LFSR chunk stops promptly. The worker records it per chunk before releasing the lease; the next claim
 flushes and re-verifies the whole chunk ("Idle check after <test>") before the entry
 runs, then forgets it. Skipped when the claiming worker wrote it and completed
 nothing since (single worker). Chunk residual state needs no lock: only the lease
@@ -711,11 +713,14 @@ stride` lines and a per-invocation summary (points, elapsed, errors, `[stopped]`
 are DEBUG.
 
 Hammering (changed 2026-12-23): both aggressor lines are filled with the victim's
-complement once, then read 200,000 times with CLFLUSHOPT/MFENCE per iteration, and
+complement once, then read 200,000 times with `flush_cache_lines` (64-byte spans,
+stepping by `cache_line_size` when smaller than 64 bytes) and MFENCE per iteration, and
 every fetched line is compared. The former non-temporal writes only had to reach the
 controller's write queue, where repeated writes to one address can merge without a
 row activation. A failing aggressor read is classified as `RowHammer (Aggressor
-read)`, the line is repaired, and the point is abandoned after eight failures.
+read)`, the line is repaired, and the point is abandoned after eight failures
+(`reads_done` increments immediately after each read/flush so all 8 iterations are
+accounted for, and post-stop aggressor writes are skipped).
 Time per point is unchanged (~42 ms, 14 points per 3.6 MiB chunk in 0.59 s against
 0.58 s). A standalone kernel benchmark had suggested twice the rate; the real
 program did not confirm it, so measure RowHammer changes in the program.
@@ -736,14 +741,24 @@ polled by the progress thread (200 ms) and once more after joining it.
 
 - Windows: pull subscription (`EvtSubscribe` with a signal event, future events only)
   to `Microsoft-Windows-WHEA-Logger` levels 1-3 in the System log; `wevtapi.dll` is
-  loaded from System32 at run time, no elevation needed. IDs follow the provider
+  loaded from System32 at run time, no elevation needed. Non-final polls drain at most
+  4 batches of 16 events (re-signaling when more remain) and final polls cap at 256
+  batches so a WHEA error storm cannot starve `halt-on-error` or shutdown. `EvtNext`
+  failures other than `ERROR_NO_MORE_ITEMS`/`ERROR_TIMEOUT` log a warning once and
+  mark monitoring degraded (`RunResult::hardware_errors_degraded`) without hiding
+  already-counted errors; `EVT_HANDLE` batches use RAII cleanup; `parseWheaEvent`
+  requires a tag boundary after `<EventID`. IDs follow the provider
   manifest (`Get-WinEvent -ListProvider`): 22/23/46-49 memory, 20/21 AMD northbridge
   (interconnect), 18/19 processor by MCi_STATUS code, everything else OTHER.
 - `classifyMachineCheck`: bits 15:0 without the filter flag; `0x0080-0x00FF` and
   `0x0280-0x02FF` memory controller, `0x0800-0x0FFF` bus/interconnect (the Zen fabric
   clock error `0x982000000002080b` is one), otherwise OTHER (caches, TLB, internal).
-- Linux: sums `ce_count`/`ue_count` of `/sys/devices/system/edac/mc/mc<N>` every 5 s;
-  without ECC memory or a driver there is no source and the log says so.
+- Linux: `EdacTracker` tracks per-controller (`mc<N>`) `ce_count`/`ue_count` baselines
+  under `/sys/devices/system/edac/mc` every 5 s with strict unsigned decimal parsing,
+  so a single-controller reset or transient unreadable controller never turns another
+  controller's pre-existing counts into phantom errors (missing, recovered, and reset
+  controllers are logged); without ECC memory or a driver there is no source and the
+  log says so.
 - Memory and interconnect errors count in the status line, trigger halt-on-error and
   exit code 1 (`RunResult::errorsDetected`); they stay separate from
   `total_errors()`. OTHER errors only warn. Detail lines are capped (16/4), counts exact.
@@ -838,9 +853,9 @@ cached 4 MiB loops (they can stay in L3 on current CPUs) and removing flushes.
 
 ### x86 cache-flush geometry
 
-Sources: `include/SimdCacheGeometry.h::x86AdvertisedFlushGranule`/`x86FlushLineSize`,
-`src/simd_ops.cpp::detect_x86_capabilities`, `flush_cache_region`,
-`tests/test_cache_geometry.h`. Verified 2026-10-14.
+Sources: `include/SimdCacheGeometry.h::x86AdvertisedFlushGranule`/`x86FlushLineSize`/`forEachFlushGranule`,
+`src/simd_ops.cpp::detect_x86_capabilities`, `flush_cache_region`, `flush_cache_lines`,
+`tests/test_cache_geometry.h`. Verified 2026-12-23.
 
 The advertised granule comes from CPUID leaf 1, EBX bits 15:8, multiplied by
 eight when EDX.CLFSH is present. This field describes both CLFLUSH and CLFLUSHOPT
