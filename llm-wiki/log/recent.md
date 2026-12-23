@@ -1,5 +1,15 @@
 # Recent Log
 
+## 2026-12-23 - Release v1.13
+
+- Bumped `kProgramVersion` to `1.13` and promoted the unreleased notes to `## 1.13 - 2026-12-23`.
+- Verification before packaging: `python build.py --tests`, `--lint`, `--run-sanitizers`
+  and the nine-target build all exited 0; `--version` reports `testsmem4u 1.13` for
+  windows-x86_64/-v3 and (WSL) linux-x86/x86_64/-v3; the v4 and ARM64 images were
+  checked by embedded version string only. 20 s run of the Windows AVX2 binary.
+- Full `--tests`/`--lint`/`--run-sanitizers`/build in one shell call exceeds a
+  10-minute tool timeout (clang-tidy and sanitizers dominate); run it in the background.
+
 ## 2026-12-23 - WHEA events now reach a running monitor
 
 Second review of `b75ed6a..a28d60b`. Two defects in the Windows part of
