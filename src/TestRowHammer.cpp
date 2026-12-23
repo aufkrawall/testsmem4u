@@ -162,9 +162,9 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                 steps.begin(uint64_t(pass) * hammer_points + std::min<uint64_t>(points_started++, hammer_points));
                 // Whole 64-byte lines: the unit one DRAM burst transfers. The
                 // distribution leaves a full stride after C, so all lines fit.
-                const size_t lineA = hammer_dist(rng) / kLineWords * kLineWords;
-                const size_t lineB = lineA + row_stride_elements;
-                const size_t lineC = lineA + 2 * row_stride_elements;
+                const size_t line_a = hammer_dist(rng) / kLineWords * kLineWords;
+                const size_t line_b = line_a + row_stride_elements;
+                const size_t line_c = line_a + 2 * row_stride_elements;
                 auto verifyLine = [&](size_t line, const char* name) {
                     simd::flush_cache_region(ptr + line, kLineWords * sizeof(uint64_t));
                     TestEngine::verifyAndReport(region, ptr + line, kLineWords, line, 0, victim_fill, 0,
@@ -175,19 +175,19 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                 // A new aggressor may previously have been a victim. Check it
                 // before overwriting so later points cannot erase an earlier flip.
                 testPhase(ctx, "RowHammer before reuse", region);
-                for (size_t line : {lineA, lineC}) {
+                for (size_t line : {line_a, line_c}) {
                     verifyLine(line, "RowHammer (Before reuse)");
                     if (ctx.shouldStop()) break;
                 }
                 if (ctx.shouldStop()) break;
 
                 if (i % 512 == 0) {
-                    LOG_DEBUG("RowHammer: Hammering point %zu/%zu (lineA=%zu, lineB=%zu, lineC=%zu, stride=%zu)",
-                              i, points_for_stride, lineA, lineB, lineC, row_stride_elements);
+                    LOG_DEBUG("RowHammer: Hammering point %zu/%zu (line_a=%zu, line_b=%zu, line_c=%zu, stride=%zu)",
+                              i, points_for_stride, line_a, line_b, line_c, row_stride_elements);
                 }
 
-                const std::array<size_t, 2> aggressors{lineA, lineC};
-                std::array<void*, 2> aggressor_lines{ptr + lineA, ptr + lineC};
+                const std::array<size_t, 2> aggressors{line_a, line_c};
+                std::array<void*, 2> aggressor_lines{ptr + line_a, ptr + line_c};
                 auto fillAggressors = [&](uint64_t value) {
                     for (size_t line : aggressors) simd::store_line_linear(ptr + line, kLineWords, value, 0);
                     simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size());
@@ -229,14 +229,14 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                 progress.addBytes(uint64_t{reads_done} * aggressors.size() * kLineWords * sizeof(uint64_t));
                 if (failed_reads) {
                     LOG_WARN("RowHammer: %zu aggressor read(s) failed within %zu iterations (offsets %zu/%zu words)%s",
-                             failed_reads, reads_done, lineA, lineC,
+                             failed_reads, reads_done, line_a, line_c,
                              failed_reads >= kMaxFailedHammerReads ? "; point abandoned" : "");
                 }
 
                 // Observe the selected victim promptly, before another point
                 // can reuse it as an aggressor. The final sweep checks all others.
                 testPhase(ctx, "RowHammer victim", region);
-                if (!ctx.shouldStop()) verifyLine(lineB, "RowHammer (Victim)");
+                if (!ctx.shouldStop()) verifyLine(line_b, "RowHammer (Victim)");
                 fillAggressors(victim_fill);
             }
         }
