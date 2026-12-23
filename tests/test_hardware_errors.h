@@ -58,11 +58,44 @@ void testEdacCounters() {
     write("mc0", "ue_count", "1\n");
     write("mc1", "ce_count", "4\n");
     write("mc2", "ce_count", "unreadable\n");
+    write("mc3", "ce_count", "-1\n");
+    write("mc4", "ce_count", "5abc\n");
     write("mcp", "ce_count", "100\n");
     write("power", "ce_count", "100\n");
     const EdacCounts counts = readEdacCounts(root.string());
-    expect(counts.controllers == 2 && counts.corrected == 7 && counts.uncorrected == 1,
-           "EDAC counters are summed over memory-controller directories only");
+    expect(counts.controllers == 2 && counts.corrected == 7 && counts.uncorrected == 1 &&
+               counts.per_controller.size() == 2,
+           "EDAC counters are summed over valid memory-controller directories only");
+
+    // Per-controller tracking: resetting one controller or losing a controller
+    // transiently must not turn another controller's historical count into errors.
+    EdacTracker tracker(counts);
+    write("mc0", "ce_count", "0\n");
+    const EdacDelta after_reset = tracker.update(readEdacCounts(root.string()));
+    expect(after_reset.corrected == 0 && after_reset.uncorrected == 0 && after_reset.reset_controllers.size() == 1 &&
+               after_reset.reset_controllers.front() == "mc0",
+           "Resetting one EDAC controller does not count another controller's pre-existing errors");
+
+    // Missing/unreadable controller keeps its baseline until it comes back.
+    std::filesystem::remove_all(root / "mc1", error);
+    const EdacDelta missing = tracker.update(readEdacCounts(root.string()));
+    expect(missing.corrected == 0 && missing.uncorrected == 0 && missing.missing_controllers.size() == 1 &&
+               missing.missing_controllers.front() == "mc1",
+           "A transiently unreadable EDAC controller emits no phantom errors");
+    const EdacDelta still_missing = tracker.update(readEdacCounts(root.string()));
+    expect(still_missing.missing_controllers.empty(), "A missing EDAC controller is warned once");
+
+    write("mc1", "ce_count", "6\n"); // baseline was 4 -> 2 real new errors
+    const EdacDelta recovered = tracker.update(readEdacCounts(root.string()));
+    expect(recovered.corrected == 2 && recovered.uncorrected == 0 && recovered.recovered_controllers.size() == 1 &&
+               recovered.recovered_controllers.front() == "mc1",
+           "A recovered EDAC controller resumes from its preserved baseline");
+
+    // Reset followed by a real post-reset error counts only that controller's new error.
+    write("mc1", "ce_count", "1\n");
+    const EdacDelta reset_with_new = tracker.update(readEdacCounts(root.string()));
+    expect(reset_with_new.corrected == 1 && reset_with_new.reset_controllers.size() == 1,
+           "A single-controller reset counts only post-reset errors on that controller");
     std::filesystem::remove_all(root, error);
 }
 

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <system_error>
 #include <vector>
 
@@ -58,6 +59,42 @@ std::optional<uint64_t> parseNumber(std::string_view text) {
     const auto result = std::from_chars(text.data(), text.data() + text.size(), value, base);
     if (text.empty() || result.ec != std::errc{} || result.ptr != text.data() + text.size()) return std::nullopt;
     return value;
+}
+
+std::optional<uint64_t> parseDecimalFile(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    if (!in) return std::nullopt;
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string_view text = raw;
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    uint64_t value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    if (text.empty() || result.ec != std::errc{} || result.ptr != text.data() + text.size()) return std::nullopt;
+    return value;
+}
+
+bool applyEdacCounter(bool& prev_has, uint64_t& prev_val, bool curr_has, uint64_t curr_val, uint64_t& out_delta) {
+    if (!curr_has) return false;
+    if (!prev_has) {
+        prev_has = true;
+        prev_val = curr_val;
+        return false;
+    }
+    if (curr_val >= prev_val) {
+        out_delta += curr_val - prev_val;
+        prev_val = curr_val;
+        return false;
+    }
+    // Single-controller reset (e.g. sysfs reset_counters or driver reload):
+    // count only post-reset errors on this controller and rebase.
+    out_delta += curr_val;
+    prev_val = curr_val;
+    return true;
 }
 
 } // namespace
@@ -121,18 +158,57 @@ EdacCounts readEdacCounts(const std::string& root) {
             name.find_first_not_of("0123456789", 2) != std::string::npos) {
             continue;
         }
-        const auto read_count = [&](const char* file, uint64_t& total) {
-            std::ifstream in(entry->path() / file);
-            uint64_t value = 0;
-            if (!(in >> value)) return false;
-            total += value;
-            return true;
-        };
-        const bool corrected = read_count("ce_count", counts.corrected);
-        const bool uncorrected = read_count("ue_count", counts.uncorrected);
-        if (corrected || uncorrected) ++counts.controllers;
+        EdacControllerCounts mc;
+        if (const auto ce = parseDecimalFile(entry->path() / "ce_count")) {
+            mc.has_corrected = true;
+            mc.corrected = *ce;
+            counts.corrected += *ce;
+        }
+        if (const auto ue = parseDecimalFile(entry->path() / "ue_count")) {
+            mc.has_uncorrected = true;
+            mc.uncorrected = *ue;
+            counts.uncorrected += *ue;
+        }
+        if (mc.has_corrected || mc.has_uncorrected) {
+            counts.per_controller.emplace(name, mc);
+            ++counts.controllers;
+        }
     }
     return counts;
+}
+
+EdacTracker::EdacTracker(const EdacCounts& initial) : baselines_(initial.per_controller) {}
+
+EdacDelta EdacTracker::update(const EdacCounts& current) {
+    EdacDelta delta;
+    delta.total_corrected = current.corrected;
+    delta.total_uncorrected = current.uncorrected;
+    for (auto& [name, prev] : baselines_) {
+        const auto it = current.per_controller.find(name);
+        if (it == current.per_controller.end()) {
+            if (!missing_[name]) {
+                missing_[name] = true;
+                delta.missing_controllers.push_back(name);
+            }
+            continue;
+        }
+        if (missing_[name]) {
+            missing_[name] = false;
+            delta.recovered_controllers.push_back(name);
+        }
+        const EdacControllerCounts& curr = it->second;
+        const bool ce_reset =
+            applyEdacCounter(prev.has_corrected, prev.corrected, curr.has_corrected, curr.corrected, delta.corrected);
+        const bool ue_reset = applyEdacCounter(prev.has_uncorrected, prev.uncorrected, curr.has_uncorrected,
+                                               curr.uncorrected, delta.uncorrected);
+        if (ce_reset || ue_reset) delta.reset_controllers.push_back(name);
+    }
+    for (const auto& [name, curr] : current.per_controller) {
+        if (baselines_.find(name) == baselines_.end()) {
+            baselines_.emplace(name, curr);
+        }
+    }
+    return delta;
 }
 
 #ifdef _WIN32
@@ -239,40 +315,46 @@ bool HardwareErrorMonitor::start() {
 struct HardwareErrorMonitor::Source {
     static constexpr const char* root = "/sys/devices/system/edac/mc";
     static constexpr std::chrono::seconds interval{5};
-    EdacCounts last = readEdacCounts(root);
+    EdacTracker tracker{readEdacCounts(root)};
     std::chrono::steady_clock::time_point last_read = std::chrono::steady_clock::now();
-
-    // Counters can be reset by an administrator; a smaller value starts anew.
-    static uint64_t increase(uint64_t before, uint64_t now) { return now >= before ? now - before : now; }
 
     void collect(HardwareErrorMonitor& monitor, bool final_poll) {
         const auto now = std::chrono::steady_clock::now();
         if (!final_poll && now - last_read < interval) return;
         last_read = now;
-        const EdacCounts current = readEdacCounts(root);
-        const uint64_t corrected = increase(last.corrected, current.corrected);
-        const uint64_t uncorrected = increase(last.uncorrected, current.uncorrected);
-        last = current;
-        if (corrected) {
-            monitor.record(HardwareErrorClass::MEMORY, corrected,
-                           "EDAC corrected=" + std::to_string(corrected) + " total=" + std::to_string(current.corrected));
+        const EdacDelta delta = tracker.update(readEdacCounts(root));
+        for (const auto& mc : delta.missing_controllers) {
+            LOG_WARN("Hardware errors: EDAC controller %s became unreadable; keeping its previous baseline",
+                     mc.c_str());
         }
-        if (uncorrected) {
-            monitor.record(HardwareErrorClass::MEMORY, uncorrected, "EDAC uncorrected=" + std::to_string(uncorrected) +
-                                                                        " total=" + std::to_string(current.uncorrected));
+        for (const auto& mc : delta.recovered_controllers) {
+            LOG_INFO("Hardware errors: EDAC controller %s is readable again", mc.c_str());
+        }
+        for (const auto& mc : delta.reset_controllers) {
+            LOG_WARN("Hardware errors: EDAC controller %s counter decreased (reset detected); rebasing", mc.c_str());
+        }
+        if (delta.corrected) {
+            monitor.record(HardwareErrorClass::MEMORY, delta.corrected,
+                           "EDAC corrected=" + std::to_string(delta.corrected) +
+                               " total=" + std::to_string(delta.total_corrected));
+        }
+        if (delta.uncorrected) {
+            monitor.record(HardwareErrorClass::MEMORY, delta.uncorrected,
+                           "EDAC uncorrected=" + std::to_string(delta.uncorrected) +
+                               " total=" + std::to_string(delta.total_uncorrected));
         }
     }
 };
 
 bool HardwareErrorMonitor::start() {
     auto source = std::make_unique<Source>();
-    if (!source->last.controllers) {
+    if (!source->tracker.controllers()) {
         LOG_INFO("Hardware errors: no EDAC memory controller in %s (no ECC memory or no driver loaded); errors "
                  "corrected by the hardware will not be noticed", Source::root);
         return false;
     }
     LOG_INFO("Hardware errors: watching %zu EDAC memory controller(s); reported memory errors fail the run",
-             source->last.controllers);
+             source->tracker.controllers());
     source_ = std::move(source);
     return true;
 }

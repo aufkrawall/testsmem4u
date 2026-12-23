@@ -3,10 +3,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace testsmem4u {
 
@@ -47,13 +49,45 @@ struct WheaEvent {
 bool parseWheaEvent(std::string_view xml, WheaEvent& event);
 HardwareErrorClass classifyWheaEvent(const WheaEvent& event) noexcept;
 
-struct EdacCounts {
-    size_t controllers = 0;
+struct EdacControllerCounts {
+    bool has_corrected = false;
+    bool has_uncorrected = false;
     uint64_t corrected = 0;
     uint64_t uncorrected = 0;
 };
 
-// Sums ce_count/ue_count of every mc<N> directory below root.
+struct EdacCounts {
+    size_t controllers = 0;
+    uint64_t corrected = 0;
+    uint64_t uncorrected = 0;
+    std::map<std::string, EdacControllerCounts> per_controller;
+};
+
+struct EdacDelta {
+    uint64_t corrected = 0;
+    uint64_t uncorrected = 0;
+    uint64_t total_corrected = 0;
+    uint64_t total_uncorrected = 0;
+    std::vector<std::string> missing_controllers;
+    std::vector<std::string> recovered_controllers;
+    std::vector<std::string> reset_controllers;
+};
+
+// Tracks per-controller EDAC baselines across polls so a single controller reset
+// or transient unreadable sysfs entry cannot turn another controller's historical
+// counts into false-positive memory errors.
+class EdacTracker {
+public:
+    explicit EdacTracker(const EdacCounts& initial);
+    EdacDelta update(const EdacCounts& current);
+    size_t controllers() const noexcept { return baselines_.size(); }
+
+private:
+    std::map<std::string, EdacControllerCounts> baselines_;
+    std::map<std::string, bool> missing_;
+};
+
+// Reads ce_count/ue_count of every mc<N> directory below root.
 EdacCounts readEdacCounts(const std::string& root);
 
 // Not thread-safe: the progress thread polls during a run, the main thread polls
