@@ -115,7 +115,17 @@ public:
     const HardwareErrorCounts& counts() const noexcept { return counts_; }
     std::string summary() const;
 
+#if defined(_WIN32) && defined(TESTSMEM4U_TESTING)
+    // The production subscription on a channel tests can write records to.
+    bool startOnChannel(const wchar_t* channel, const wchar_t* query) { return subscribe(channel, query); }
+    // Blocks until Windows signals new records; false on timeout.
+    bool waitForRecords(uint32_t timeout_ms);
+#endif
+
 private:
+#ifdef _WIN32
+    bool subscribe(const wchar_t* channel, const wchar_t* query);
+#endif
     struct Source;
     std::unique_ptr<Source> source_;
     HardwareErrorCounts counts_;

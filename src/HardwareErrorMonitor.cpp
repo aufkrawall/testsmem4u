@@ -232,6 +232,11 @@ struct HardwareErrorMonitor::Source {
     decltype(&EvtNext) next = nullptr;
     decltype(&EvtRender) render = nullptr;
     decltype(&EvtClose) close = nullptr;
+    // Diagnostics: records seen only by the final poll mean the signal never came.
+    uint64_t polls = 0;
+    uint64_t signalled_polls = 0;
+    uint64_t running_events = 0;
+    uint64_t final_events = 0;
 
     Source() = default;
     Source(const Source&) = delete;
@@ -251,18 +256,17 @@ struct HardwareErrorMonitor::Source {
         return target != nullptr;
     }
 
-    bool open() {
+    bool open(const wchar_t* channel, const wchar_t* query) {
         library = LoadLibraryExW(L"wevtapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library || !load(subscribe, "EvtSubscribe") || !load(next, "EvtNext") || !load(render, "EvtRender") ||
             !load(close, "EvtClose")) {
             return false;
         }
-        signal = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        // Initially set: Windows signals new records only after EvtNext has reported
+        // an empty subscription once, so the first poll must call it unprompted.
+        signal = CreateEventW(nullptr, TRUE, TRUE, nullptr);
         if (!signal) return false;
-        // Critical, error and warning levels; informational records are no errors.
-        const wchar_t* query = L"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and "
-                               L"(Level=1 or Level=2 or Level=3)]]";
-        subscription = subscribe(nullptr, signal, L"System", query, nullptr, nullptr, nullptr,
+        subscription = subscribe(nullptr, signal, channel, query, nullptr, nullptr, nullptr,
                                  EvtSubscribeToFutureEvents);
         return subscription != nullptr;
     }
@@ -289,25 +293,45 @@ struct HardwareErrorMonitor::Source {
     }
 
     void collect(HardwareErrorMonitor& monitor, bool final_poll) {
-        if (monitor.degraded()) return;
-        if (WaitForSingleObject(signal, 0) != WAIT_OBJECT_0 && !final_poll) return;
-        // Reset before draining: a record arriving meanwhile signals again.
-        ResetEvent(signal);
+        const bool signalled = WaitForSingleObject(signal, 0) == WAIT_OBJECT_0;
+        ++polls;
+        if (signalled) ++signalled_polls;
+        if (signalled || final_poll) {
+            // Reset before draining: a record arriving meanwhile signals again.
+            ResetEvent(signal);
+            (final_poll ? final_events : running_events) += drain(monitor, final_poll);
+        }
+        if (final_poll) {
+            LOG_DEBUG("Hardware errors: WHEA polls=%llu signalled=%llu events-while-running=%llu events-at-end=%llu%s",
+                      static_cast<unsigned long long>(polls), static_cast<unsigned long long>(signalled_polls),
+                      static_cast<unsigned long long>(running_events), static_cast<unsigned long long>(final_events),
+                      monitor.degraded() ? " [degraded]" : "");
+        }
+    }
+
+    // Records the queued events, up to the batch limit, and returns their number.
+    uint64_t drain(HardwareErrorMonitor& monitor, bool final_poll) {
         // Bound non-final polls so a WHEA storm cannot starve halt-on-error or
         // status updates while workers keep running; final polls cap shutdown.
         const size_t max_batches = final_poll ? 256 : 4;
         std::array<EVT_HANDLE, 16> events{};
-        DWORD returned = 0;
+        uint64_t drained = 0;
         size_t batches = 0;
         while (batches < max_batches) {
+            DWORD returned = 0; // EvtNext leaves it untouched on some failures
             if (!next(subscription, static_cast<DWORD>(events.size()), events.data(), 0, 0, &returned)) {
                 const DWORD err = GetLastError();
-                if (err != ERROR_NO_MORE_ITEMS && err != ERROR_TIMEOUT) {
+                // Windows reports an empty subscription as ERROR_NO_MORE_ITEMS once and
+                // as ERROR_INVALID_OPERATION on every further call until a new record
+                // arrives. The latter is normal in the final poll, and in any poll whose
+                // signalling record the previous drain had already taken.
+                const bool empty = err == ERROR_NO_MORE_ITEMS || err == ERROR_TIMEOUT || err == ERROR_INVALID_OPERATION;
+                if (!empty) {
                     LOG_WARN("Hardware errors: Windows WHEA subscription failed mid-run (error=%lu); further "
                              "hardware errors will not be noticed", err);
                     monitor.markDegraded();
                 }
-                return;
+                return drained;
             }
             struct BatchGuard {
                 decltype(&EvtClose) close_fn;
@@ -329,6 +353,7 @@ struct HardwareErrorMonitor::Source {
                                parsed ? "WHEA event " + std::to_string(event.id) + " " + event.detail
                                       : std::string("unreadable WHEA event"));
             }
+            drained += returned;
             ++batches;
         }
         if (!final_poll) {
@@ -338,12 +363,25 @@ struct HardwareErrorMonitor::Source {
             LOG_WARN("Hardware errors: Windows WHEA final drain reached %zu events; stopping drain to finish shutdown",
                      max_batches * events.size());
         }
+        return drained;
     }
 };
 
 bool HardwareErrorMonitor::start() {
+    // Critical, error and warning levels; informational records are no errors.
+    return subscribe(L"System", L"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and "
+                                L"(Level=1 or Level=2 or Level=3)]]");
+}
+
+#ifdef TESTSMEM4U_TESTING
+bool HardwareErrorMonitor::waitForRecords(uint32_t timeout_ms) {
+    return source_ && WaitForSingleObject(source_->signal, timeout_ms) == WAIT_OBJECT_0;
+}
+#endif
+
+bool HardwareErrorMonitor::subscribe(const wchar_t* channel, const wchar_t* query) {
     auto source = std::make_unique<Source>();
-    if (!source->open()) {
+    if (!source->open(channel, query)) {
         const DWORD err = GetLastError();
         last_error_ = static_cast<uint32_t>(err);
         LOG_WARN("Hardware errors: cannot subscribe to Windows WHEA events (error=%lu); errors corrected by the "

@@ -102,6 +102,47 @@ void testEdacCounters() {
     std::filesystem::remove_all(root, error);
 }
 
+#ifdef _WIN32
+// Real records through the Windows event log, because the signalling rules of its
+// subscriptions are what a fake would get wrong: a monitor that never asked for
+// records is never signalled, and saw every error only after the run. Writes two
+// informational records to the Application log, which needs no elevation.
+void testWindowsEventsReachARunningMonitor() {
+    const std::wstring source = L"testsmem4u-selftest-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring query = L"*[System[Provider[@Name='" + source + L"']]]";
+    const std::unique_ptr<void, decltype(&DeregisterEventSource)> log(RegisterEventSourceW(nullptr, source.c_str()),
+                                                                      &DeregisterEventSource);
+    HardwareErrorMonitor live;
+    if (!log || !live.startOnChannel(L"Application", query.c_str())) {
+        const DWORD error = log ? live.lastError() : GetLastError();
+        if (error == ERROR_ACCESS_DENIED) std::cout << "[SKIP] Windows Event Log access denied in this sandbox\n";
+        else expect(false, "The Application log can be written and subscribed without elevation");
+        return;
+    }
+    live.poll(); // the first poll of a run finds nothing
+    for (uint64_t expected = 1; expected <= 2; ++expected) {
+        const wchar_t* text = L"testsmem4u unit test record; no hardware error occurred.";
+        // Event ID 47 is a corrected memory error in the WHEA provider's numbering.
+        if (!ReportEventW(log.get(), EVENTLOG_INFORMATION_TYPE, 0, 47, nullptr, 1, 0, &text, nullptr)) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) std::cout << "[SKIP] Windows Event Log is read-only here\n";
+            else expect(false, "A test record can be written to the Application log");
+            return;
+        }
+        // Repeats only if a late signal belongs to a record that is already counted. A
+        // degraded monitor no longer polls, so its signal would stay set forever.
+        while (live.active() && live.counts().memory < expected && live.waitForRecords(10000)) live.poll();
+        expect(live.counts().memory == expected && live.active(),
+               "Windows signals a new record and a non-final poll counts it during the run");
+        // Nothing is queued now. Neither poll may mistake that for a failed
+        // subscription, and the next record must still arrive.
+        live.poll(true);
+        live.poll(true);
+        expect(live.active() && !live.degraded() && live.counts().memory == expected,
+               "Polling a drained subscription keeps the monitor healthy");
+    }
+}
+#endif
+
 void testHardwareErrorsFailTheRun() {
     auto guard = Platform::allocateMemoryRAII(size_t{64} * 1024, false, false, true);
     expect(guard.valid(), "Hardware-error suite allocation");
@@ -151,6 +192,8 @@ void testHardwareErrorsFailTheRun() {
         expect(live.active() && !live.degraded(), "Windows WHEA events can be subscribed without elevation");
         live.poll();
         live.poll(true);
+        live.poll(true); // an already drained subscription reports a different error code
+        expect(live.active() && !live.degraded(), "Polling without new WHEA events keeps the monitor healthy");
     } else if (live.lastError() == ERROR_ACCESS_DENIED) {
         std::cout << "[SKIP] Windows Event Log access denied in this sandbox\n";
     } else {

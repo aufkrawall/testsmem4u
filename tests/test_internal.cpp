@@ -788,6 +788,9 @@ int main() try {
     testHardwareErrorClassification();
     testEdacCounters();
     testHardwareErrorsFailTheRun();
+#ifdef _WIN32
+    testWindowsEventsReachARunningMonitor();
+#endif
     testDisabledEntriesAreNotScheduled();
     testPreparationExceptionCleanup();
     testStopBeforeRunIsKept();
