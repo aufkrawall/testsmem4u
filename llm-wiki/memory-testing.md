@@ -743,16 +743,34 @@ polled by the progress thread (200 ms) and once more after joining it.
   to `Microsoft-Windows-WHEA-Logger` levels 1-3 in the System log; `wevtapi.dll` is
   loaded from System32 at run time, no elevation needed. Non-final polls drain at most
   4 batches of 16 events (re-signaling when more remain) and final polls cap at 256
-  batches so a WHEA error storm cannot starve `halt-on-error` or shutdown. `EvtNext`
-  failures other than `ERROR_NO_MORE_ITEMS`/`ERROR_TIMEOUT` log a warning once and
-  mark monitoring degraded (`RunResult::hardware_errors_degraded`) without hiding
-  already-counted errors; `EVT_HANDLE` batches use RAII cleanup; `parseWheaEvent`
+  batches so a WHEA error storm cannot starve `halt-on-error` or shutdown.
+- Windows signalling rules (measured 2026-12-23, `wevtapi.dll`, Windows 11): the signal
+  event is set for new records only after `EvtNext` has returned
+  `ERROR_NO_MORE_ITEMS` once, so it is created set and the first poll calls `EvtNext`
+  unprompted. Created unset, no non-final poll ever saw an event. A drained
+  subscription returns `ERROR_NO_MORE_ITEMS` (259) once and `ERROR_INVALID_OPERATION`
+  (4317) on every further call, without writing the returned count; it stays usable
+  and signals the next record. Both codes (and `ERROR_TIMEOUT`) therefore mean
+  "empty". The event is reset before draining so that no wakeup is lost; a record
+  taken by the running drain can leave it set, which costs one empty poll. Other
+  `EvtNext` failures log a warning once and mark monitoring degraded
+  (`RunResult::hardware_errors_degraded`) without hiding already-counted errors.
+- Diagnostics: with `--debug` the final poll logs `WHEA polls=... signalled=...
+  events-while-running=... events-at-end=...`. `signalled=0` means the subscription
+  was never armed.
+- WHEA parsing: `EVT_HANDLE` batches use RAII cleanup; `parseWheaEvent`
   requires a tag boundary after `<EventID`. IDs follow the provider
   manifest (`Get-WinEvent -ListProvider`): 22/23/46-49 memory, 20/21 AMD northbridge
   (interconnect), 18/19 processor by MCi_STATUS code, everything else OTHER.
 - `classifyMachineCheck`: bits 15:0 without the filter flag; `0x0080-0x00FF` and
   `0x0280-0x02FF` memory controller, `0x0800-0x0FFF` bus/interconnect (the Zen fabric
   clock error `0x982000000002080b` is one), otherwise OTHER (caches, TLB, internal).
+  AMD Zen memory controllers log DRAM ECC errors as `0x011B` (Linux logs such as
+  `MC17_STATUS ... 0xdc2040000000011b`), a cache-hierarchy code that L3 errors can
+  carry too. It stays OTHER because the bank/vendor context to separate them is not
+  evaluated; `describeWheaEvent` marks such events 18/19 as ambiguous in the log. It
+  is unverified whether Windows ever reports them that way instead of as memory
+  events 46-49, which need no code.
 - Linux: `EdacTracker` tracks per-controller (`mc<N>`) `ce_count`/`ue_count` baselines
   under `/sys/devices/system/edac/mc` every 5 s with strict unsigned decimal parsing,
   so a single-controller reset or transient unreadable controller never turns another
@@ -764,8 +782,11 @@ polled by the progress thread (200 ms) and once more after joining it.
   `total_errors()`. OTHER errors only warn. Detail lines are capped (16/4), counts exact.
 - Limits: Windows may log corrected errors late, after a short run has ended; DDR5
   on-die ECC corrections are not reported by any interface. Not verified against a
-  real WHEA/EDAC error; live delivery was checked with the same code subscribed to
-  the PowerShell operational channel.
+  real WHEA/EDAC error. `testWindowsEventsReachARunningMonitor` delivers real records
+  through the production subscription code: it writes two informational records per
+  runner to the Application log (source `testsmem4u-selftest-<pid>`, no elevation) and
+  waits on the subscription's signal, not on time. The earlier manual check on the
+  PowerShell operational channel did not reveal that mid-run polls were dead.
 
 ## Default preset layout (interleaved, 2026-11-14)
 

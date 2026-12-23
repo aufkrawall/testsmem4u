@@ -1,5 +1,36 @@
 # Recent Log
 
+## 2026-12-23 - WHEA events now reach a running monitor
+
+Second review of `b75ed6a..a28d60b`. Two defects in the Windows part of
+`HardwareErrorMonitor`, both reproduced with the production code on a live event
+channel by two independent probes:
+
+- **Mid-run polls were dead (since `6b91c15`):** the subscription's signal event was
+  created unset, but Windows sets it only after `EvtNext` has reported an empty
+  subscription once. Non-final polls waited for the signal first, so events surfaced
+  only in the final poll: no halt-on-error, no live count, and at most 4096 events.
+  The event is now created set.
+- **Drained subscription taken for a failure (since `38a7192`):** `EvtNext` returns
+  259 once and 4317 (`ERROR_INVALID_OPERATION`) on further calls. 4317 marked
+  monitoring as interrupted; this was hidden by the first defect and would have hit
+  the final poll of every normal run. It now means "empty".
+- **Test:** `testWindowsEventsReachARunningMonitor` writes real records to the
+  Application log. It fails with the old code (5 assertions in the runner) and with
+  only the first fix (4). The old live test never delivered an event.
+- **Diagnostics:** DEBUG line `WHEA polls=... signalled=... events-while-running=...
+  events-at-end=...`; ambiguous machine-check code `0x011B` (L3 or AMD DRAM ECC) is
+  marked in the log but still counted as OTHER.
+- **Rejected:** mapping `0x011B` to MEMORY; L3 errors can carry the same code.
+- **Verification:** `python build.py --tests` (baseline/AVX2/x86 runners, 32 CLI/build tests,
+  4 Linux-only skipped), ASan and UBSan (baseline/AVX2 + CLI suite), clang-tidy on all
+  files with warnings as errors, cross-builds of `linux-x86_64`, `linux-x86` and
+  `windows-arm64`, 3 s runs of the Windows AVX2 build (`polls=15 signalled=1`, no false
+  alarm) and of the Linux x86_64 build in WSL. No real WHEA/EDAC error was available.
+- **Review result for the other commits of the day:** no defects found in RandomAccess,
+  RowHammer, idle checks, flush spans and EDAC tracking (by reading and the existing
+  tests; no AVX-512/ARM64 execution).
+
 ## 2026-12-23 - Review fixes for detection audit and hardware-error monitor
 
 Code review of `b75ed6a..b7b17b2` found five concrete issues; all are fixed
