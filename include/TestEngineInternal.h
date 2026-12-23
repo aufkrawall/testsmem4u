@@ -282,6 +282,12 @@ inline void classifyAndLogErrors(const MemoryRegion& region, const uint64_t* ptr
     }
 }
 
+// Idle-check description of a region that holds one uniform value or one LFSR
+// stream (kind UNIFORM: value, kind LFSR: first state).
+inline ResidualPattern residualOf(ResidualPattern::Kind kind, uint64_t p0, const MemoryRegion& region) {
+    return {kind, p0, 0, 0, 0, region.base_offset_bytes, region.size};
+}
+
 // SimpleTest "Pattern Mode=3": per-beat complement (simd::BeatPattern). Param0
 // is the even word, its complement the odd word, Param1 the address-tag step
 // (odd values give every 16-byte unit its own tag; 0 makes the tag constant).

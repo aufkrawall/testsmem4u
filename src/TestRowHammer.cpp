@@ -252,6 +252,10 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
         }
     }
 
+    if (!ctx.shouldStop()) {
+        // Every point restored its aggressors to the victim value.
+        res.residual = residualOf(ResidualPattern::Kind::UNIFORM, victim_patterns[1], region);
+    }
     LOG_DEBUG("RowHammer: region offset=%zu bytes=%zu points=%zu elapsed=%.3fs errors=%llu%s",
               region.base_offset_bytes, region.size, hammer_points,
               std::chrono::duration<double>(std::chrono::steady_clock::now() - hammer_start).count(),

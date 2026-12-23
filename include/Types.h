@@ -11,10 +11,11 @@ namespace testsmem4u {
 // chunk can re-verify it before overwriting it: the data then sat idle for as
 // long as other chunks were being tested. Values use global word numbers g:
 // UNIFORM p0; XOR p0 ^ g * p1; LINEAR p0 + g * p1; BEAT simd::beat_value with
-// even p0, odd p1, salt and step. [offset, offset + bytes) is the region (global
-// byte offsets) the description covers.
+// even p0, odd p1, salt and step; LFSR the simd::fill_lfsr stream that starts
+// with state p0 at offset. [offset, offset + bytes) is the region (global byte
+// offsets) the description covers.
 struct ResidualPattern {
-    enum class Kind : uint8_t { NONE, UNIFORM, XOR, LINEAR, BEAT };
+    enum class Kind : uint8_t { NONE, UNIFORM, XOR, LINEAR, BEAT, LFSR };
     Kind kind = Kind::NONE;
     uint64_t p0 = 0;
     uint64_t p1 = 0;

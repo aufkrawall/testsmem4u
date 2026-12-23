@@ -200,6 +200,9 @@ TestResult TestEngine::runWalkingBit(TestContext& ctx, const MemoryRegion& regio
                                  [&](size_t) { return pattern; }, res, ctx, name, stop);
             progress.addBytes(n * sizeof(uint64_t));
         }
+        if (bit == 63 && !ctx.shouldStop()) {
+            res.residual = residualOf(ResidualPattern::Kind::UNIFORM, pattern, region);
+        }
     }
 
     return res;

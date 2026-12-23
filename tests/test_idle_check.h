@@ -44,9 +44,32 @@ void testResidualDescriptionsMatchMemory() {
     {
         TestContext ctx;
         check("RandomAccess", TestEngine::runRandomAccess(ctx, region, tc, false), Kind::LINEAR);
-        TestContext walking;
-        expect(!TestEngine::runWalkingOnes(walking, region, tc, false).residual.valid(),
+        TestContext copies;
+        expect(!TestEngine::runBlockMove(copies, region, tc, false).residual.valid(),
                "Tests without a described final state leave no idle-check data");
+    }
+    for (uint32_t repeats : {1U, 2U}) {
+        tc.parameter = repeats;
+        TestContext ctx;
+        const std::string suffix = " x" + std::to_string(repeats);
+        check("MovingInversion" + suffix, TestEngine::runMovingInversion(ctx, region, tc, false), Kind::UNIFORM);
+        check("MovingInversionLFSR" + suffix, TestEngine::runMovingInversionLFSR(ctx, region, tc, false), Kind::LFSR);
+    }
+    tc.parameter = 1;
+    {
+        TestContext ctx;
+        check("LFSRPattern", TestEngine::runLFSRPattern(ctx, region, tc, false), Kind::LFSR);
+        check("WalkingOnes", TestEngine::runWalkingOnes(ctx, region, tc, false), Kind::UNIFORM);
+        check("WalkingZeros", TestEngine::runWalkingZeros(ctx, region, tc, false), Kind::UNIFORM);
+        check("MovingInversionWalking", TestEngine::runMovingInversionWalking(ctx, region, tc, false), Kind::UNIFORM);
+        check("RowHammer", TestEngine::runRowHammerTest(ctx, region, tc, false), Kind::UNIFORM);
+        // A march cancelled between its phases holds inverted or mixed data.
+        TestContext cancelled;
+        cancelled.phase_hook = [&](const char* phase, const MemoryRegion&) {
+            if (std::string(phase) == "March inverted") cancelled.requestStop();
+        };
+        expect(!TestEngine::runMovingInversion(cancelled, region, tc, false).residual.valid(),
+               "A cancelled march leaves no idle-check data");
     }
     // Sub-blocks: global-address data describes the whole region, block-relative
     // mirror data does not.

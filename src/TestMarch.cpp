@@ -80,6 +80,10 @@ TestResult runMarch(TestContext& ctx, const MemoryRegion& region,
         simd::flush_cache_region(ptr, count * sizeof(uint64_t));
         testPhase(ctx, phase == 0 ? "March inverted" : "March restored", region);
     }
+    // The backward phase restored the original data and the final phase only read it.
+    if (!ctx.shouldStop()) {
+        res.residual = residualOf(lfsr ? ResidualPattern::Kind::LFSR : ResidualPattern::Kind::UNIFORM, seed, region);
+    }
     LOG_DEBUG("March(%s seed=0x%016llx): offset=%zu words=%zu errors=%llu (unverified=%llu) in %.3fs%s",
               lfsr ? "LFSR-table" : "uniform-register", static_cast<unsigned long long>(seed),
               region.base_offset_bytes, count,
@@ -96,6 +100,13 @@ TestResult runMarch(TestContext& ctx, const MemoryRegion& region,
 uint64_t test_lfsr_next(uint64_t value) { return simd::lfsrNext(value); }
 #endif
 
+// Adds one march to the running total; the last one describes the data left behind
+// (invalid if it was cancelled).
+static void addMarch(TestResult& total, const TestResult& march) {
+    total.merge(march);
+    total.residual = march.residual;
+}
+
 TestResult TestEngine::runMovingInversion(TestContext& ctx, const MemoryRegion& region,
                                          const TestConfig& config, bool stop) {
     TestResult res;
@@ -106,7 +117,7 @@ TestResult TestEngine::runMovingInversion(TestContext& ctx, const MemoryRegion& 
         // Repetitions alternate a value and its complement; each pair gets a new
         // value (the first pair of pass 0 is the configured pattern).
         const uint64_t base = config.pattern_param0 ^ variationMask(config.variation, r / 2);
-        res.merge(runMarch(ctx, region, (r & 1) ? ~base : base, false, stop));
+        addMarch(res, runMarch(ctx, region, (r & 1) ? ~base : base, false, stop));
     }
     return res;
 }
@@ -119,7 +130,7 @@ TestResult TestEngine::runMovingInversionWalking(TestContext& ctx, const MemoryR
     for (uint32_t r = 0; r < repeats && !ctx.shouldStop(); ++r) {
         for (unsigned bit = 0; bit < 64 && !ctx.shouldStop(); ++bit) {
             steps.begin(uint64_t{r} * 64 + bit);
-            res.merge(runMarch(ctx, region, 1ULL << bit, false, stop));
+            addMarch(res, runMarch(ctx, region, 1ULL << bit, false, stop));
         }
     }
     return res;
@@ -133,7 +144,7 @@ TestResult TestEngine::runMovingInversionLFSR(TestContext& ctx, const MemoryRegi
     for (uint32_t r = 0; r < repeats && !ctx.shouldStop(); ++r) {
         steps.begin(r);
         const uint64_t seed = regionSeed(config.pattern_param0, region.base_offset_bytes, config.variation, r);
-        res.merge(runMarch(ctx, region, seed, true, stop));
+        addMarch(res, runMarch(ctx, region, seed, true, stop));
     }
     return res;
 }
@@ -162,6 +173,7 @@ TestResult TestEngine::runLFSRPattern(TestContext& ctx, const MemoryRegion& regi
                              [&](size_t k) { return expected[k - i]; }, res, ctx, "LFSR", stop);
         progress.addBytes(n * sizeof(uint64_t));
     }
+    if (!ctx.shouldStop()) res.residual = residualOf(ResidualPattern::Kind::LFSR, seed, region);
     LOG_DEBUG("LFSRPattern(seed=0x%016llx): offset=%zu words=%zu lanes=%zu errors=%llu in %.3fs%s",
               static_cast<unsigned long long>(seed), region.base_offset_bytes, count,
               simd::kLfsrGenerationLanes,
