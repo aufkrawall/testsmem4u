@@ -90,6 +90,25 @@ void testResidualDescriptionsMatchMemory() {
     tc.function = "MirrorMove";
     expect(!TestEngine::runRegionWork(ctx, big, tc, false).residual.valid(),
            "Block-wise mirror moves leave no whole-chunk description");
+    tc.function = "LFSRPattern";
+    expect(!TestEngine::runRegionWork(ctx, big, tc, false).residual.valid(),
+           "Block-wise LFSR leaves no whole-chunk description");
+    const ResidualPattern lfsr_a{Kind::LFSR, 0x1234ULL, 0, 0, 0, 0, 4096};
+    const ResidualPattern lfsr_b{Kind::LFSR, 0x1234ULL, 0, 0, 0, 4096, 4096};
+    expect(!lfsr_a.sameData(lfsr_b), "LFSR residuals are block-relative and never merge even with identical seeds");
+    {
+        // LFSR idle verification with halt-on-error stops after the first failing
+        // 512-word slice instead of checking and logging the entire 2 MiB block.
+        TestContext lfsr_ctx;
+        const auto filled = TestEngine::runLFSRPattern(lfsr_ctx, region, tc, false);
+        memory[3] ^= 1;
+        memory[600] ^= 1; // second 512-word slice
+        TestContext halt_ctx;
+        const auto halted = verifyResidual(halt_ctx, region, filled.residual, "check", true);
+        expect(halt_ctx.shouldStop() && halted.total_errors() == 1 &&
+                   halted.bytes_tested == size_t{512} * sizeof(uint64_t),
+               "Halting LFSR idle check stops after the first failing 512-word slice");
+    }
     TestContext stopped;
     stopped.phase_hook = [&](const char* phase, const MemoryRegion&) {
         if (std::string(phase) == "Simple verify") stopped.requestStop();

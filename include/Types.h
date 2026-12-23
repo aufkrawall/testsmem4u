@@ -26,7 +26,9 @@ struct ResidualPattern {
 
     bool valid() const { return kind != Kind::NONE && bytes != 0; }
     bool sameData(const ResidualPattern& other) const {
-        return kind == other.kind && p0 == other.p0 && p1 == other.p1 && salt == other.salt && step == other.step;
+        // LFSR streams start at each region's own offset and cannot merge across blocks.
+        return kind != Kind::LFSR && kind == other.kind && p0 == other.p0 && p1 == other.p1 &&
+               salt == other.salt && step == other.step;
     }
 };
 

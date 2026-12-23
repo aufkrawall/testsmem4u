@@ -46,12 +46,15 @@ std::string IdleCheckStats::summary() const {
 namespace {
 
 // Compares ptr[start .. start+count) with the LFSR stream whose next state is
-// `state` and returns the state after the last word.
+// `state` and returns the state after the last verified word. Stops on
+// cancellation/halt after each 512-word slice so a corrupted block cannot flood
+// logs or stall halt-on-error across an entire 2 MiB block.
 uint64_t verifyLfsrBlock(const MemoryRegion& chunk, uint64_t* ptr, size_t start, size_t count, uint64_t state,
-                         TestResult& res, TestContext& ctx, const char* name, bool halt_on_error) {
+                         TestResult& res, TestContext& ctx, VerificationProgress& progress, const char* name,
+                         bool halt_on_error) {
     std::array<uint64_t, 512> expected{};
     std::vector<std::pair<uint64_t, uint64_t>> errors;
-    for (size_t done = 0; done < count; done += expected.size()) {
+    for (size_t done = 0; done < count && !ctx.shouldStop(); done += expected.size()) {
         const size_t n = std::min(expected.size(), count - done);
         const size_t offset = start + done;
         state = simd::generate_lfsr_expected(expected.data(), n, state);
@@ -59,6 +62,7 @@ uint64_t verifyLfsrBlock(const MemoryRegion& chunk, uint64_t* ptr, size_t start,
         const size_t found = simd::verify_words(ptr + offset, expected.data(), n, errors);
         classifyAndLogErrors(chunk, ptr, errors, found, offset, [&](size_t k) { return expected[k - offset]; }, res,
                              ctx, name, halt_on_error);
+        progress.addBytes(n * sizeof(uint64_t));
     }
     return state;
 }
@@ -82,14 +86,15 @@ TestResult verifyResidual(TestContext& ctx, const MemoryRegion& chunk, const Res
     for (size_t i = 0; i < count && !ctx.shouldStop(); i += block) {
         const size_t n = std::min(block, count - i);
         if (pattern.kind == Kind::LFSR) {
-            lfsr_state = verifyLfsrBlock(chunk, ptr, i, n, lfsr_state, res, ctx, name.c_str(), halt_on_error);
+            lfsr_state = verifyLfsrBlock(chunk, ptr, i, n, lfsr_state, res, ctx, progress, name.c_str(), halt_on_error);
         } else if (pattern.kind == Kind::BEAT) {
             verifyBeatAndReport(chunk, ptr, i, n, beat, res, ctx, name.c_str(), halt_on_error);
+            progress.addBytes(n * sizeof(uint64_t));
         } else {
             TestEngine::verifyAndReport(chunk, ptr + i, n, i, mode, pattern.p0, pattern.p1, res, ctx, name,
                                         halt_on_error);
+            progress.addBytes(n * sizeof(uint64_t));
         }
-        progress.addBytes(n * sizeof(uint64_t));
     }
     return res;
 }
