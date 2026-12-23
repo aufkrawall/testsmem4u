@@ -138,8 +138,20 @@ static void flushRegionOpt(uint8_t* ptr, size_t bytes, size_t line_size) {
 #ifdef __clang__
 __attribute__((target("clflushopt")))
 #endif
-static void flushLinesOpt(void* const* lines, size_t count) {
-    for (size_t i = 0; i < count; ++i) _mm_clflushopt(lines[i]);
+static void flushLinesOpt(void* const* lines, size_t count, size_t span_bytes, size_t line_size) {
+    if (span_bytes <= line_size) {
+        for (size_t i = 0; i < count; ++i) _mm_clflushopt(lines[i]);
+    } else if (span_bytes && line_size) {
+        for (size_t i = 0; i < count; ++i) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(lines[i]);
+            const size_t prefix = addr % line_size;
+            auto* first = reinterpret_cast<uint8_t*>(addr - prefix);
+            const size_t total = span_bytes + prefix;
+            for (size_t offset = 0; offset < total; offset += line_size) {
+                _mm_clflushopt(first + offset);
+            }
+        }
+    }
     _mm_mfence();
 }
 
@@ -151,11 +163,19 @@ void flush_cache_line(void* ptr) {
     }
 }
 
-void flush_cache_lines(void* const* lines, size_t count) {
-    if (getCapabilities().has_clflushopt) {
-        flushLinesOpt(lines, count);
-    } else {
+void flush_cache_lines(void* const* lines, size_t count, size_t span_bytes) {
+    const SimdCapabilities caps = getCapabilities();
+    const size_t line_size = caps.cache_line_size;
+    if (caps.has_clflushopt) {
+        flushLinesOpt(lines, count, span_bytes, line_size);
+    } else if (span_bytes <= line_size) {
         for (size_t i = 0; i < count; ++i) _mm_clflush(lines[i]);
+        _mm_mfence();
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            detail::forEachFlushGranule(reinterpret_cast<uintptr_t>(lines[i]), span_bytes, line_size,
+                                        [](uintptr_t addr) { _mm_clflush(reinterpret_cast<void*>(addr)); });
+        }
         _mm_mfence();
     }
 }
@@ -234,8 +254,16 @@ void flush_cache_region(void* ptr, size_t bytes) {
 #endif
 
 #if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__) && !defined(_M_IX86)
-void flush_cache_lines(void* const* lines, size_t count) {
-    for (size_t i = 0; i < count; ++i) flush_cache_line(lines[i]);
+void flush_cache_lines(void* const* lines, size_t count, size_t span_bytes) {
+    const size_t line_size = getCapabilities().cache_line_size;
+    if (span_bytes <= line_size) {
+        for (size_t i = 0; i < count; ++i) flush_cache_line(lines[i]);
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            detail::forEachFlushGranule(reinterpret_cast<uintptr_t>(lines[i]), span_bytes, line_size,
+                                        [](uintptr_t addr) { flush_cache_line(reinterpret_cast<void*>(addr)); });
+        }
+    }
     memory_fence();
 }
 #endif

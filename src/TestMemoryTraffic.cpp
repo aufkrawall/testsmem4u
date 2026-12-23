@@ -223,7 +223,7 @@ TestResult TestEngine::runRandomAccess(TestContext& ctx, const MemoryRegion& reg
                 if (phase == 0) simd::store_line_linear(ptr + idx, lineWords(idx), ~first, inverted_step);
                 else simd::store_line_linear(ptr + idx, lineWords(idx), first, kRandomAccessStep);
             }
-            simd::flush_cache_lines(flush_lines.data(), n);
+            simd::flush_cache_lines(flush_lines.data(), n, line_words * sizeof(uint64_t));
         }
         done += n;
     }

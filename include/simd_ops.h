@@ -47,9 +47,10 @@ void sfence();
 // Cache Management
 void flush_cache_line(void* ptr);
 
-// Flush a batch with one capability dispatch and one fence. Entries may share
-// a cache line; callers must finish all stores before calling this function.
-void flush_cache_lines(void* const* lines, size_t count);
+// Flush a batch of aligned `span_bytes`-sized spans with one capability dispatch
+// and one fence, stepping by the CPU's flush granule when it is smaller than
+// `span_bytes`. Callers must finish all stores before calling this function.
+void flush_cache_lines(void* const* lines, size_t count, size_t span_bytes = 64);
 
 // Flush entire memory region from cache - essential for true RAM testing
 // This ensures subsequent reads come from DRAM, not CPU cache

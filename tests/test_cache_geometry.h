@@ -20,6 +20,22 @@ void testCacheFlushGeometry() {
     expect(simd::detail::x86AdvertisedFlushGranule(0x00001000U, 0) == 0 &&
                simd::detail::x86FlushLineSize(0x00001000U, 0) == 64,
            "Flush granule is unavailable without the CLFSH feature bit");
+    {
+        auto collect = [](uintptr_t addr, size_t span, size_t granule) {
+            std::vector<uintptr_t> out;
+            simd::detail::forEachFlushGranule(addr, span, granule, [&](uintptr_t a) { out.push_back(a); });
+            return out;
+        };
+        expect(collect(0x1000, 64, 64) == std::vector<uintptr_t>({0x1000}),
+               "64-byte aligned span on 64-byte granule emits one flush");
+        expect(collect(0x1000, 64, 32) == std::vector<uintptr_t>({0x1000, 0x1020}),
+               "64-byte span on 32-byte granule flushes both sub-lines");
+        expect(collect(0x1000, 64, 16) == std::vector<uintptr_t>({0x1000, 0x1010, 0x1020, 0x1030}),
+               "64-byte span on 16-byte granule flushes all four sub-lines");
+        expect(collect(0x1008, 64, 64) == std::vector<uintptr_t>({0x1000, 0x1040}),
+               "Unaligned 64-byte span flushes both intersecting cache lines");
+        expect(collect(0x1000, 0, 64).empty(), "Empty flush span emits no flushes");
+    }
 #if defined(__x86_64__) || defined(__i386__)
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
     __cpuid_count(1, 0, eax, ebx, ecx, edx);

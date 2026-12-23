@@ -190,7 +190,8 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                 std::array<void*, 2> aggressor_lines{ptr + line_a, ptr + line_c};
                 auto fillAggressors = [&](uint64_t value) {
                     for (size_t line : aggressors) simd::store_line_linear(ptr + line, kLineWords, value, 0);
-                    simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size());
+                    simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size(),
+                                            kLineWords * sizeof(uint64_t));
                 };
                 fillAggressors(aggressor_fill);
 
@@ -210,7 +211,8 @@ TestResult TestEngine::runRowHammerTest(TestContext& ctx, const MemoryRegion& re
                         mismatches[side] = simd::verify_line_linear(ptr + aggressors[side], kLineWords, aggressor_fill,
                                                                     0, observed[side].data());
                     }
-                    simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size());
+                    simd::flush_cache_lines(aggressor_lines.data(), aggressor_lines.size(),
+                                            kLineWords * sizeof(uint64_t));
                     if (!(mismatches[0] | mismatches[1])) continue;
                     std::vector<std::pair<uint64_t, uint64_t>> errors;
                     for (size_t side = 0; side < aggressors.size(); ++side) {

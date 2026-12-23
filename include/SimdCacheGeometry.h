@@ -29,4 +29,17 @@ constexpr size_t x86FlushLineSize(uint32_t leaf1_ebx, uint32_t leaf1_edx) noexce
     return granule ? std::min(granule, kMaxFlushStride) : kMaxFlushStride;
 }
 
+// Invokes flush(aligned_address) for every cache-line granule intersecting
+// [address, address + span_bytes).
+template <typename FlushFn>
+inline void forEachFlushGranule(uintptr_t address, size_t span_bytes, size_t line_size, FlushFn&& flush) {
+    if (!span_bytes || !line_size) return;
+    const size_t prefix = address % line_size;
+    const uintptr_t first = address - prefix;
+    const size_t total = span_bytes + prefix;
+    for (size_t offset = 0; offset < total; offset += line_size) {
+        flush(first + offset);
+    }
+}
+
 } // namespace testsmem4u::simd::detail
